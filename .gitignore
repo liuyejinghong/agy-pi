@@ -1,0 +1,9 @@
+.DS_Store
+node_modules/
+*.log
+.env
+.env.*
+profiles.json
+profiles*.json
+*.local.*
+.tmp/

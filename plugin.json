@@ -1,0 +1,21 @@
+{
+  "name": "agy-pi",
+  "displayName": "Agy Pi",
+  "version": "0.1.0",
+  "description": "Magpie-synced Pi model manager side panel, clean-room read-only adversarial reviewer, and closed-book benchmark runner for Antigravity.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "liuyejinghong",
+    "url": "https://github.com/liuyejinghong"
+  },
+  "homepage": "https://github.com/liuyejinghong/agy-pi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/liuyejinghong/agy-pi"
+  },
+  "suggestedPrompts": [
+    "Open Agy Pi to inspect available Magpie models and configure the default reviewer",
+    "Run an independent adversarial plan review using the default Pi reviewer",
+    "Run a closed-book benchmark across all enabled Pi models on a task directory"
+  ]
+}
