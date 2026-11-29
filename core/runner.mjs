@@ -391,11 +391,25 @@ export async function runPiTask({
       execCwd = workspaceDir;
     }
 
+    const thinkingBudgets =
+      resolvedThinking === 'xhigh' || resolvedThinking === 'max'
+        ? (() => {
+            const targetBudget = resolvedThinking === 'max' ? 65536 : 32768;
+            const maxOut = catalogModel?.maxTokens;
+            const safeBudget =
+              typeof maxOut === 'number' && maxOut > 4096
+                ? Math.max(16384, Math.min(targetBudget, maxOut - 4096))
+                : targetBudget;
+            return { high: safeBudget };
+          })()
+        : null;
+
     const settings = {
       enableInstallTelemetry: false,
       defaultProvider: 'magpie',
       defaultModel: resolvedModel,
       ...(resolvedThinking ? { defaultThinkingLevel: resolvedThinking } : {}),
+      ...(thinkingBudgets ? { thinkingBudgets } : {}),
       defaultProjectTrust: 'never',
       quietStartup: true,
       images: { blockImages: !allowImages },

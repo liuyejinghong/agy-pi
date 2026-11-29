@@ -166,9 +166,10 @@ describe('core/runner.mjs', () => {
                 id: 'channel-a/model-pro',
                 name: 'Model Pro',
                 contextWindow: 256000,
+                maxTokens: 128000,
                 cost: { input: 2, output: 10 },
                 reasoning: true,
-                thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', max: 'max' },
+                thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
               },
               {
                 id: 'channel-b/model-long',
@@ -382,6 +383,33 @@ describe('core/runner.mjs', () => {
     assert.match(results[1].error, /simulated provider failure/);
     assert.equal(results[2].ok, true);
     assert.equal(results[3].ok, true);
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('injects distinct thinkingBudgets for xhigh and max while passing --thinking', async () => {
+    const xhighRes = await runPiTask({
+      mode: 'review',
+      modelId: 'channel-a/model-pro',
+      thinking: 'xhigh',
+      prompt: 'Check xhigh budget',
+      cwd: rootDir,
+      tmpRoot,
+    });
+    const xhighMeta = JSON.parse(xhighRes.finalText);
+    assert.equal(xhighMeta.args[xhighMeta.args.indexOf('--thinking') + 1], 'xhigh');
+    assert.equal(xhighMeta.settings.thinkingBudgets.high, 32768);
+
+    const maxRes = await runPiTask({
+      mode: 'review',
+      modelId: 'channel-b/model-long',
+      thinking: 'max',
+      prompt: 'Check max budget',
+      cwd: rootDir,
+      tmpRoot,
+    });
+    const maxMeta = JSON.parse(maxRes.finalText);
+    assert.equal(maxMeta.args[maxMeta.args.indexOf('--thinking') + 1], 'max');
+    assert.equal(maxMeta.settings.thinkingBudgets.high, 65536);
     assert.deepEqual(readdirSync(tmpRoot), []);
   });
 });

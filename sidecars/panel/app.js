@@ -14,6 +14,9 @@
 
   const t = (key, vars) => i18n().t(key, vars);
 
+  const REFRESH_SVG =
+    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.75v2.75h-2.75"/></svg>';
+
   // ---------- Theme sync (matches host Antigravity light/dark theme) ----------
   function syncScheme() {
     const probe = document.createElement('span');
@@ -25,7 +28,7 @@
     if (nums.length < 3) return;
     const scale = c.startsWith('color(') ? 1 : 255;
     const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const lum = 0.2126 * r + 0.7152 * g + 0.7152 * 0 + 0.0722 * b;
     const theme = lum < 0.5 ? 'dark' : 'light';
     if (document.documentElement.dataset.theme !== theme) {
       document.documentElement.dataset.theme = theme;
@@ -60,7 +63,7 @@
   function formatCost(cost) {
     if (!cost || (cost.input == null && cost.output == null)) return '';
     if (isFreeCost(cost)) return t('free');
-    return `$${cost.input} / $${cost.output}`;
+    return `$${cost.input}/$${cost.output}`;
   }
 
   function formatClock(iso) {
@@ -126,9 +129,6 @@
       ui.lastSyncLabel = formatClock(payload.updatedAt);
       if (force) {
         setStatus(t('statusRefreshed'), 'neutral');
-      } else if (!ui.statusText) {
-        ui.statusText = t('statusSynced');
-        ui.statusTone = 'neutral';
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -187,12 +187,12 @@
       setStatus(
         t('statusTestOk', {
           model: res.model || modelId || 'pi',
+          thinking: res.thinking || 'default',
           sec,
           cost: formatUsd(res.costUsd),
         }),
         'ok'
       );
-      // Re-sync gateway status quietly after a successful test
       await loadState({ force: false, silent: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -207,28 +207,49 @@
   function renderHeader(models) {
     const appEl = document.getElementById('app');
     const version = appEl?.dataset?.version || '';
-    const online = Boolean(ui.data?.gateway?.online);
+    const pi = ui.data?.pi || {};
+    const gw = ui.data?.gateway || {};
+    const online = Boolean(gw.online);
     const enabledModels = models.filter((m) => m.enabled);
     const readyCount = online ? enabledModels.length : 0;
+    const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
+    const cliText = pi.installed
+      ? `pi${pi.version ? ` ${pi.version}` : ''}`
+      : t('piMissing');
+    const latency = online && gw.latencyMs != null ? ` ${gw.latencyMs}ms` : '';
+    const gwTip = `${cliText} · ${t('gatewayLabel')} (${hostPort}) · ${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}`;
 
     return `
       <header class="panel-header">
         <div class="header-left">
           <h1 class="panel-title truncate">${esc(t('title'))}</h1>
           ${version ? `<span class="version-tag tabular-nums">${esc(version)}</span>` : ''}
-          ${ui.data ? `<span class="ready-count tabular-nums">${readyCount}/${enabledModels.length} ${esc(t('readyCountSuffix'))}</span>` : ''}
+          ${
+            ui.data
+              ? `<span class="gw-pill tabular-nums" title="${esc(gwTip)}">
+                  <span class="dot ${!pi.installed ? 'dot-warn' : online ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
+                  <span class="mono">${esc(cliText)}</span>
+                  <span class="gw-sep">·</span>
+                  <span>${esc(online ? `Magpie${latency}` : t('offline'))}</span>
+                </span>`
+              : ''
+          }
         </div>
         <div class="header-actions">
           <button
             type="button"
-            class="btn"
+            class="btn btn-compact ${online ? 'tone-ok' : 'tone-err'}"
+            data-action="test-conn"
+            ${ui.testing || !pi.installed ? 'disabled' : ''}
+          >${esc(ui.testing ? t('testing') : t('testConn'))}</button>
+          <button
+            type="button"
+            class="icon-btn ${ui.refreshing ? 'is-spinning' : ''}"
             data-action="refresh"
             title="${esc(t('refreshTitle'))}"
+            aria-label="${esc(t('refresh'))}"
             ${ui.refreshing ? 'disabled' : ''}
-          >
-            <span class="${ui.refreshing ? 'spin-once' : ''}" aria-hidden="true">↻</span>
-            <span>${esc(t('refresh'))}</span>
-          </button>
+          >${REFRESH_SVG}</button>
           <button
             type="button"
             class="btn btn-lang"
@@ -240,30 +261,17 @@
     `;
   }
 
-  function renderGatewayBar() {
-    const pi = ui.data?.pi || {};
-    const gw = ui.data?.gateway || {};
-    const online = Boolean(gw.online);
-    const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
-    const cliText = pi.installed
-      ? `pi${pi.version ? ` v${pi.version}` : ''}`
-      : t('piMissing');
-    const latencyText = online && gw.latencyMs != null ? ` · ${gw.latencyMs}ms` : '';
-
+  function renderStatusBanner() {
+    if (!ui.statusText) return '';
+    const toneClass = ui.statusTone === 'ok' ? 'is-ok' : ui.statusTone === 'err' ? 'is-err' : '';
     return `
-      <section class="gateway-bar" aria-label="Pi and Magpie status">
-        <div class="gateway-info">
-          <span class="dot ${!pi.installed ? 'dot-warn' : online ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
-          <span class="gateway-cli mono">${esc(cliText)}</span>
-          <span class="gateway-meta">${esc(t('gatewayLabel'))} (${esc(hostPort)}) · ${esc(online ? t('online') : t('offline'))}${esc(latencyText)}</span>
+      <div class="status-banner ${toneClass}" role="status">
+        <span class="status-text" title="${esc(ui.statusText)}">${esc(ui.statusText)}</span>
+        <div class="status-right">
+          ${ui.lastSyncLabel ? `<span class="status-time tabular-nums">${esc(ui.lastSyncLabel)}</span>` : ''}
+          <button type="button" class="status-dismiss" data-action="dismiss-status" aria-label="Dismiss">×</button>
         </div>
-        <button
-          type="button"
-          class="btn btn-compact ${online ? 'tone-ok' : 'tone-err'}"
-          data-action="test-conn"
-          ${ui.testing || !pi.installed ? 'disabled' : ''}
-        >${esc(ui.testing ? t('testing') : t('testConn'))}</button>
-      </section>
+      </div>
     `;
   }
 
@@ -305,82 +313,48 @@
       .join('');
 
     return `
-      <div class="effort-row">
-        <span class="effort-label">${esc(t('effortLabel'))}</span>
-        <div class="effort-group" role="group" aria-label="${esc(model.name || model.id)} ${esc(t('effortLabel'))}">
-          ${btns}
-        </div>
+      <div class="effort-group" role="group" title="${esc(t('effortLabel'))}" aria-label="${esc(model.name || model.id)} ${esc(t('effortLabel'))}">
+        ${btns}
       </div>
     `;
   }
 
-  function renderRolesSection(model) {
+  function renderRoleEditor(model) {
+    if (ui.editingRolesModelId !== model.id) return '';
     const roles = Array.isArray(model.roles) ? model.roles : [];
-    const editing = ui.editingRolesModelId === model.id;
     const presets = i18n().PRESET_ROLES;
 
-    const tagsHtml = roles
-      .map((role) => {
-        const display = i18n().formatRole(role);
-        return `
-          <span class="role-chip">
-            <span>${esc(display)}</span>
-            ${
-              editing
-                ? `<button type="button" class="role-remove-btn" data-action="remove-role" data-id="${esc(model.id)}" data-role="${esc(role)}" aria-label="${esc(t('removeTagAria', { tag: display }))}">×</button>`
-                : ''
-            }
-          </span>
-        `;
-      })
-      .join('');
-
-    const editorHtml = editing
-      ? `
-        <div class="role-editor">
-          <div class="role-editor-presets">
-            ${presets
-              .map((preset) => {
-                const active = roles.includes(preset);
-                return `
-                  <button
-                    type="button"
-                    class="role-chip role-chip-btn ${active ? 'is-active' : ''}"
-                    data-action="toggle-role"
-                    data-id="${esc(model.id)}"
-                    data-role="${esc(preset)}"
-                    ${ui.mutating ? 'disabled' : ''}
-                  >${active ? '✓ ' : '+ '}${esc(i18n().formatRole(preset))}</button>
-                `;
-              })
-              .join('')}
-          </div>
-          <form class="role-editor-form" data-role-form="${esc(model.id)}">
-            <input
-              type="text"
-              class="role-input"
-              name="role"
-              maxlength="32"
-              placeholder="${esc(t('addTagPlaceholder'))}"
-              autocomplete="off"
-            />
-            <button type="submit" class="btn btn-compact" ${ui.mutating ? 'disabled' : ''}>${esc(t('addTagBtn'))}</button>
-          </form>
-        </div>
-      `
-      : '';
-
     return `
-      <div class="roles-row">
-        ${tagsHtml}
-        <button
-          type="button"
-          class="role-edit-toggle"
-          data-action="toggle-role-editor"
-          data-id="${esc(model.id)}"
-        >${esc(editing ? t('doneTags') : `+ ${t('editTags')}`)}</button>
+      <div class="role-editor">
+        <div class="role-editor-presets">
+          ${presets
+            .map((preset) => {
+              const active = roles.includes(preset);
+              return `
+                <button
+                  type="button"
+                  class="role-chip role-chip-btn ${active ? 'is-active' : ''}"
+                  data-action="toggle-role"
+                  data-id="${esc(model.id)}"
+                  data-role="${esc(preset)}"
+                  ${ui.mutating ? 'disabled' : ''}
+                >${active ? '✓ ' : '+ '}${esc(i18n().formatRole(preset))}</button>
+              `;
+            })
+            .join('')}
+        </div>
+        <form class="role-editor-form" data-role-form="${esc(model.id)}">
+          <input
+            type="text"
+            class="role-input"
+            name="role"
+            maxlength="32"
+            placeholder="${esc(t('addTagPlaceholder'))}"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-compact" ${ui.mutating ? 'disabled' : ''}>${esc(t('addTagBtn'))}</button>
+        </form>
       </div>
-      ${editorHtml}
     `;
   }
 
@@ -403,40 +377,63 @@
       .map((m) => {
         const isDefault = m.id === defaultId || Boolean(m.isDefault);
         const dotClass = online ? 'dot-ok' : 'dot-err';
-        const ctxStr = `${t('ctxPrefix')} ${formatContextK(m.contextWindow)}`;
+        const ctxVal = formatContextK(m.contextWindow);
         const costStr = formatCost(m.cost);
         const free = isFreeCost(m.cost);
+        const roles = Array.isArray(m.roles) ? m.roles : [];
+        const editing = ui.editingRolesModelId === m.id;
+
+        const tagsHtml = roles
+          .map((role) => {
+            const display = i18n().formatRole(role);
+            return `
+              <span class="role-chip">
+                <span>${esc(display)}</span>
+                ${
+                  editing
+                    ? `<button type="button" class="role-remove-btn" data-action="remove-role" data-id="${esc(m.id)}" data-role="${esc(role)}" aria-label="${esc(t('removeTagAria', { tag: display }))}">×</button>`
+                    : ''
+                }
+              </span>
+            `;
+          })
+          .join('');
 
         return `
           <article class="model-card ${isDefault ? 'is-default' : ''}">
-            <div class="card-row-flex">
-              <div class="card-title-group">
+            <div class="card-top">
+              <div class="card-ident">
                 <span class="dot ${dotClass}" aria-hidden="true"></span>
                 <span class="model-name">${esc(m.name || m.id)}</span>
-                <span class="pill pill-channel mono">${esc(m.channel || 'magpie')}</span>
                 ${isDefault ? `<span class="pill pill-badge tone-primary">${esc(t('defaultBadge'))}</span>` : ''}
-                ${!online ? `<span class="pill tone-err">${esc(t('offlineBadge'))}</span>` : ''}
+                <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
               </div>
-              <div class="card-controls">
+              <div class="card-right tabular-nums">
+                <span class="meta-num" title="${esc(`${t('ctxPrefix')} ${ctxVal} · ${t('syncedFromMagpie')}`)}">${esc(ctxVal)}</span>
+                ${costStr ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(costStr)}</span>` : ''}
                 ${
                   !isDefault
-                    ? `<button type="button" class="btn btn-compact" data-action="set-default" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setDefault'))}</button>`
+                    ? `<button type="button" class="btn-ghost" data-action="set-default" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setDefault'))}</button>`
                     : ''
                 }
                 ${renderToggle(m)}
               </div>
             </div>
 
-            <div class="card-row-flex">
-              <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
-              <div class="meta-pills tabular-nums">
-                <span class="pill pill-meta tone-muted" title="${esc(t('syncedFromMagpie'))}">${esc(ctxStr)}</span>
-                ${costStr ? `<span class="pill pill-meta ${free ? 'tone-ok' : 'tone-muted'}">${esc(costStr)}</span>` : ''}
+            <div class="card-bottom">
+              <div class="roles-inline">
+                ${tagsHtml}
+                <button
+                  type="button"
+                  class="role-edit-toggle"
+                  data-action="toggle-role-editor"
+                  data-id="${esc(m.id)}"
+                >${esc(editing ? t('doneTags') : roles.length ? '+' : `+ ${t('editTags')}`)}</button>
               </div>
+              ${renderEffortControl(m)}
             </div>
 
-            ${renderEffortControl(m)}
-            ${renderRolesSection(m)}
+            ${renderRoleEditor(m)}
           </article>
         `;
       })
@@ -449,25 +446,21 @@
 
     const rows = disabledModels
       .map((m) => {
-        const ctxStr = `${t('ctxPrefix')} ${formatContextK(m.contextWindow)}`;
+        const ctxVal = formatContextK(m.contextWindow);
         const costStr = formatCost(m.cost);
         const free = isFreeCost(m.cost);
 
         return `
           <div class="other-model-row">
-            <div class="other-model-main">
-              <div class="other-model-head">
-                <span class="model-name">${esc(m.name || m.id)}</span>
-                <span class="pill pill-channel mono">${esc(m.channel || 'magpie')}</span>
-              </div>
-              <div class="other-model-sub tabular-nums">
-                <span class="mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
-                <span>·</span>
-                <span>${esc(ctxStr)}</span>
-                ${costStr ? `<span>·</span><span class="${free ? 'tone-ok pill' : ''}">${esc(costStr)}</span>` : ''}
-              </div>
+            <div class="other-model-left">
+              <span class="other-name">${esc(m.name || m.id)}</span>
+              <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
             </div>
-            ${renderToggle(m)}
+            <div class="other-model-right tabular-nums">
+              <span class="meta-num">${esc(ctxVal)}</span>
+              ${costStr ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(costStr)}</span>` : ''}
+              ${renderToggle(m)}
+            </div>
           </div>
         `;
       })
@@ -483,33 +476,29 @@
     `;
   }
 
-  function renderFooter() {
-    const text = ui.statusText || t('statusSynced');
-    const toneClass = ui.statusTone === 'ok' ? 'is-ok' : ui.statusTone === 'err' ? 'is-err' : '';
-
-    return `
-      <footer class="status-footer ${toneClass}">
-        <span class="status-text" title="${esc(text)}">${esc(text)}</span>
-        ${ui.lastSyncLabel ? `<span class="status-time tabular-nums">${esc(ui.lastSyncLabel)}</span>` : ''}
-      </footer>
-    `;
-  }
-
   function render() {
     const root = document.getElementById('app');
     if (!root) return;
     const models = getModels();
-    const enabledModels = models.filter((m) => m.enabled);
+    const defaultId = ui.data?.defaultReviewer || null;
+
+    // Always pin the default reviewer at index 0 while preserving stable order for others
+    const enabledModels = models
+      .filter((m) => m.enabled)
+      .sort((a, b) => {
+        const aDef = a.id === defaultId || Boolean(a.isDefault) ? 0 : 1;
+        const bDef = b.id === defaultId || Boolean(b.isDefault) ? 0 : 1;
+        return aDef - bDef;
+      });
     const disabledModels = models.filter((m) => !m.enabled);
 
     root.innerHTML = `
       ${renderHeader(models)}
-      ${renderGatewayBar()}
+      ${renderStatusBanner()}
       <main class="cards-list" aria-label="External Pi models">
         ${renderEnabledCards(enabledModels)}
       </main>
       ${renderOtherModels(disabledModels, enabledModels.length)}
-      ${renderFooter()}
     `;
 
     const detailsEl = document.getElementById('other-models-details');
@@ -531,6 +520,12 @@
       const nextLang = i18n().getLang() === 'zh' ? 'en' : 'zh';
       i18n().setLang(nextLang);
       document.documentElement.lang = nextLang === 'en' ? 'en' : 'zh-CN';
+      render();
+      return;
+    }
+
+    if (action === 'dismiss-status') {
+      ui.statusText = '';
       render();
       return;
     }

@@ -101,6 +101,7 @@ app.api(
       return {
         ok: true,
         model: res?.model || modelId || null,
+        thinking: res?.actualThinking || res?.requestedThinking || null,
         durationMs: res?.durationMs ?? null,
         costUsd: res?.costUsd ?? 0,
         reply: res?.reply ?? res?.text ?? '',
