@@ -1,18 +1,22 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
+  accessSync,
+  chmodSync,
+  constants,
   cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import readline from 'node:readline';
 
@@ -218,6 +222,10 @@ function killProcessGroup(pid, signal) {
   }
 }
 
+const DEFAULT_EXEC_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'];
+const SUBAGENT_EXTENSION_TOOLS = ['Agent', 'StopAgent', 'AgentStatus'];
+const SEATBELT_BIN = '/usr/bin/sandbox-exec';
+
 function normalizeAtFiles(atFiles) {
   if (!Array.isArray(atFiles)) return [];
   return atFiles
@@ -226,6 +234,218 @@ function normalizeAtFiles(atFiles) {
       const trimmed = f.trim();
       return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
     });
+}
+
+function resolveExecutableOnPath(name, pathEnv = process.env.PATH || '') {
+  for (const dir of String(pathEnv || '').split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    try {
+      const st = statSync(candidate);
+      if (!st.isFile()) continue;
+      accessSync(candidate, constants.X_OK);
+      try {
+        return realpathSync(candidate);
+      } catch {
+        return resolve(candidate);
+      }
+    } catch {
+      // continue searching PATH
+    }
+  }
+  return null;
+}
+
+function safeRealpath(targetPath) {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isPathUnder(childPath, parentDir) {
+  if (childPath === parentDir) return true;
+  const prefix = parentDir.endsWith('/') ? parentDir : `${parentDir}/`;
+  return childPath.startsWith(prefix);
+}
+
+function sbQuote(value) {
+  const str = String(value);
+  if (str.includes('\n') || str.includes('\r') || str.includes('\0')) {
+    throw new Error(`Invalid path for Seatbelt profile: ${JSON.stringify(str)}`);
+  }
+  return `"${str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function collectAncestorDirs(paths) {
+  const dirs = new Set();
+  for (const rawPath of paths) {
+    if (!rawPath || typeof rawPath !== 'string') continue;
+    let cur = dirname(rawPath);
+    while (true) {
+      dirs.add(cur);
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return Array.from(dirs).sort();
+}
+
+export function buildSeatbeltProfile({
+  denyRoots = [],
+  allowReadFiles = [],
+  execCwd,
+  runDir,
+  piBinary,
+  sourceAgentDir,
+  nodeExecPath = process.execPath,
+  subagents = 'off',
+}) {
+  const deniedSet = new Set();
+  for (const root of Array.isArray(denyRoots) ? denyRoots : []) {
+    if (typeof root !== 'string' || !root.trim()) continue;
+    deniedSet.add(safeRealpath(root.trim()));
+  }
+  const deniedSubpaths = Array.from(deniedSet);
+
+  const execCwdAbs = resolve(execCwd);
+  const execCwdReal = safeRealpath(execCwd);
+  const runDirAbs = resolve(runDir);
+  const runDirReal = safeRealpath(runDir);
+  const piBinAbs = resolve(piBinary);
+  const piBinReal = safeRealpath(piBinary);
+  const installDirAbs = resolve(join(sourceAgentDir, 'install'));
+  const installDirReal = safeRealpath(installDirAbs);
+  const npmDirAbs = resolve(join(sourceAgentDir, 'npm'));
+  const npmDirReal = safeRealpath(npmDirAbs);
+  const nodeExecAbs = resolve(nodeExecPath);
+  const nodeExecReal = safeRealpath(nodeExecPath);
+  const nodePrefixAbs = resolve(dirname(dirname(nodeExecAbs)));
+  const nodePrefixReal = safeRealpath(dirname(dirname(nodeExecReal)));
+
+  const allowReadEntries = [];
+  const allowReadRealSet = new Set();
+  for (const filePath of Array.isArray(allowReadFiles) ? allowReadFiles : []) {
+    if (typeof filePath !== 'string' || !filePath.trim()) continue;
+    const abs = resolve(filePath.trim());
+    const real = safeRealpath(abs);
+    allowReadEntries.push(abs, real);
+    allowReadRealSet.add(real);
+  }
+
+  const ancestorSeeds = [
+    execCwdAbs,
+    execCwdReal,
+    runDirAbs,
+    runDirReal,
+    piBinAbs,
+    piBinReal,
+    installDirAbs,
+    installDirReal,
+    nodeExecAbs,
+    nodeExecReal,
+    nodePrefixAbs,
+    nodePrefixReal,
+    ...allowReadEntries,
+  ];
+  if (subagents === 'self') {
+    ancestorSeeds.push(npmDirAbs, npmDirReal);
+  }
+  const metadataLiterals = collectAncestorDirs(ancestorSeeds);
+
+  const readFilters = [];
+  const seenReadFilters = new Set();
+  const addReadFilter = (expr) => {
+    if (!seenReadFilters.has(expr)) {
+      seenReadFilters.add(expr);
+      readFilters.push(expr);
+    }
+  };
+
+  addReadFilter(`(literal ${sbQuote(piBinReal)})`);
+  addReadFilter(`(literal ${sbQuote(piBinAbs)})`);
+  addReadFilter(`(subpath ${sbQuote(installDirReal)})`);
+  if (deniedSubpaths.some((root) => isPathUnder(nodeExecReal, root))) {
+    addReadFilter(`(subpath ${sbQuote(nodePrefixReal)})`);
+  }
+  if (subagents === 'self') {
+    addReadFilter(`(subpath ${sbQuote(npmDirReal)})`);
+  }
+  for (const realFile of allowReadRealSet) {
+    addReadFilter(`(literal ${sbQuote(realFile)})`);
+  }
+
+  const rwSubpaths = Array.from(new Set([execCwdReal, runDirReal]));
+
+  const lines = ['(version 1)', '(allow default)'];
+
+  if (deniedSubpaths.length > 0) {
+    lines.push(
+      `(deny file-read* file-write* ${deniedSubpaths.map((p) => `(subpath ${sbQuote(p)})`).join(' ')})`
+    );
+  }
+
+  if (metadataLiterals.length > 0) {
+    lines.push(
+      `(allow file-read-metadata ${metadataLiterals.map((p) => `(literal ${sbQuote(p)})`).join(' ')})`
+    );
+  }
+
+  if (readFilters.length > 0) {
+    lines.push(`(allow file-read* ${readFilters.join(' ')})`);
+  }
+
+  lines.push(
+    `(allow file-read* file-write* ${rwSubpaths.map((p) => `(subpath ${sbQuote(p)})`).join(' ')})`
+  );
+  lines.push('(deny network-outbound)');
+  lines.push('(allow network-outbound (remote ip "localhost:*"))');
+  lines.push('(allow network-outbound (remote unix-socket))');
+
+  return lines.join('\n') + '\n';
+}
+
+function parseExecTools(tools) {
+  if (tools === undefined || tools === null || tools === '') {
+    return { defaultTools: [...DEFAULT_EXEC_TOOLS], noTools: false };
+  }
+  if (typeof tools === 'string') {
+    const trimmed = tools.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'none') {
+      return { defaultTools: [], noTools: true };
+    }
+    const list = [];
+    const seen = new Set();
+    for (const part of trimmed.split(',')) {
+      const name = part.trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      list.push(name);
+    }
+    if (list.length === 0) {
+      return { defaultTools: [], noTools: true };
+    }
+    return { defaultTools: list, noTools: false };
+  }
+  if (Array.isArray(tools)) {
+    const list = [];
+    const seen = new Set();
+    for (const item of tools) {
+      if (typeof item !== 'string') continue;
+      const name = item.trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      list.push(name);
+    }
+    if (list.length === 0) {
+      return { defaultTools: [], noTools: true };
+    }
+    return { defaultTools: list, noTools: false };
+  }
+  throw new Error(`Invalid tools value: expected comma-separated string, "none", or string array.`);
 }
 
 export async function runPiTask({
@@ -237,16 +457,36 @@ export async function runPiTask({
   taskDir,
   benchKind = 'review',
   atFiles = [],
+  tools,
+  subagents = 'off',
+  sandbox = 'none',
+  denyRoots = [],
+  allowReadFiles = [],
+  baseUrl,
   allowContextFiles,
   allowImages = false,
   timeoutSec = 300,
   tmpRoot = DEFAULT_TMP_ROOT,
 } = {}) {
-  if (!['ping', 'review', 'bench'].includes(mode)) {
-    throw new Error(`Invalid mode "${mode}". Expected one of: ping, review, bench.`);
+  if (!['ping', 'review', 'bench', 'exec'].includes(mode)) {
+    throw new Error(`Invalid mode "${mode}". Expected one of: ping, review, bench, exec.`);
   }
   if (mode === 'bench' && !['review', 'edit'].includes(benchKind)) {
     throw new Error(`Invalid benchKind "${benchKind}". Expected "review" or "edit".`);
+  }
+  if (!['off', 'self'].includes(subagents)) {
+    throw new Error(`Invalid subagents "${subagents}". Expected "off" or "self".`);
+  }
+  if (!['none', 'seatbelt'].includes(sandbox)) {
+    throw new Error(`Invalid sandbox "${sandbox}". Expected "none" or "seatbelt".`);
+  }
+  if (sandbox === 'seatbelt') {
+    if (process.platform !== 'darwin') {
+      throw new Error('Seatbelt sandbox (--sandbox seatbelt) is only supported on macOS.');
+    }
+    if (!existsSync(SEATBELT_BIN)) {
+      throw new Error(`Seatbelt binary not found at ${SEATBELT_BIN}.`);
+    }
   }
 
   reapDeadRuns(tmpRoot);
@@ -312,6 +552,33 @@ export async function runPiTask({
     }
   }
 
+  let resolvedExecCwd = null;
+  if (mode === 'exec') {
+    if (!cwd || typeof cwd !== 'string') {
+      throw new Error('cwd is required for exec mode.');
+    }
+    resolvedExecCwd = resolve(cwd);
+    if (!existsSync(resolvedExecCwd) || !statSync(resolvedExecCwd).isDirectory()) {
+      throw new Error(`cwd does not exist or is not a directory: ${resolvedExecCwd}`);
+    }
+  }
+
+  const sourceAgentDir = resolvePiAgentDir();
+  let subagentsEntryPath = null;
+  if (subagents === 'self') {
+    subagentsEntryPath = join(
+      sourceAgentDir,
+      'npm',
+      'node_modules',
+      'pi-subagents-lite',
+      'src',
+      'index.ts'
+    );
+    if (!existsSync(subagentsEntryPath)) {
+      throw new Error(`pi-subagents-lite entry not found: ${subagentsEntryPath}`);
+    }
+  }
+
   mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
   const runDir = join(tmpRoot, `run-${Date.now()}-${randomBytes(4).toString('hex')}`);
   mkdirSync(runDir, { mode: 0o700 });
@@ -344,13 +611,56 @@ export async function runPiTask({
 
     const agentDir = join(runDir, 'agent');
     mkdirSync(agentDir, { mode: 0o700 });
+    mkdirSync(join(agentDir, 'agents'), { mode: 0o700 });
 
-    const sourceAgentDir = resolvePiAgentDir();
     for (const fileName of ['auth.json', 'models.json']) {
       const srcPath = join(sourceAgentDir, fileName);
       if (existsSync(srcPath)) {
-        symlinkSync(srcPath, join(agentDir, fileName));
+        const dstPath = join(agentDir, fileName);
+        cpSync(srcPath, dstPath, { dereference: true });
+        chmodSync(dstPath, 0o600);
       }
+    }
+
+    if (typeof baseUrl === 'string' && baseUrl.trim()) {
+      const modelsDst = join(agentDir, 'models.json');
+      if (!existsSync(modelsDst)) {
+        throw new Error(`Cannot rewrite baseUrl: models.json not found in ${sourceAgentDir}`);
+      }
+      const modelsJson = JSON.parse(readFileSync(modelsDst, 'utf8'));
+      if (!modelsJson?.providers?.magpie || typeof modelsJson.providers.magpie !== 'object') {
+        throw new Error('Cannot rewrite baseUrl: providers.magpie not found in models.json');
+      }
+      const rewrittenBaseUrl = baseUrl.trim();
+      modelsJson.providers.magpie.baseUrl = rewrittenBaseUrl;
+      if (Array.isArray(modelsJson.providers.magpie.models)) {
+        for (const model of modelsJson.providers.magpie.models) {
+          if (model && typeof model === 'object' && Object.prototype.hasOwnProperty.call(model, 'baseUrl')) {
+            model.baseUrl = rewrittenBaseUrl;
+          }
+        }
+      }
+      writeFileSync(modelsDst, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
+      chmodSync(modelsDst, 0o600);
+    }
+
+    if (subagents === 'self') {
+      const subagentsConfig = {
+        agent: {
+          default: null,
+          includeContextFiles: false,
+          loadExtensionsImplicitly: false,
+          loadSkillsImplicitly: false,
+        },
+        concurrency: {
+          default: 2,
+        },
+      };
+      writeFileSync(
+        join(agentDir, 'subagents-lite.json'),
+        JSON.stringify(subagentsConfig, null, 2) + '\n',
+        { mode: 0o600 }
+      );
     }
 
     let defaultTools = [];
@@ -389,6 +699,22 @@ export async function runPiTask({
       }
       contextArgs = allowContextFiles === true ? [] : ['--no-context-files'];
       execCwd = workspaceDir;
+    } else if (mode === 'exec') {
+      const parsedTools = parseExecTools(tools);
+      defaultTools = parsedTools.defaultTools;
+      toolArgs = parsedTools.noTools ? ['--no-tools'] : ['--tools', defaultTools.join(',')];
+      contextArgs = allowContextFiles === true ? [] : ['--no-context-files'];
+      execCwd = resolvedExecCwd;
+    }
+
+    if (subagents === 'self' && toolArgs[0] === '--tools') {
+      const cliTools = [...defaultTools];
+      for (const extTool of SUBAGENT_EXTENSION_TOOLS) {
+        if (!cliTools.includes(extTool)) {
+          cliTools.push(extTool);
+        }
+      }
+      toolArgs = ['--tools', cliTools.join(',')];
     }
 
     const thinkingBudgets =
@@ -425,7 +751,20 @@ export async function runPiTask({
     });
 
     const scrubbedEnv = buildScrubbedEnv(agentDir);
+    const python3Path = resolveExecutableOnPath(
+      'python3',
+      scrubbedEnv.PATH || process.env.PATH || ''
+    );
+    if (python3Path) {
+      const binDir = join(runDir, 'bin');
+      mkdirSync(binDir, { mode: 0o700 });
+      symlinkSync(python3Path, join(binDir, 'python'));
+      scrubbedEnv.PATH = scrubbedEnv.PATH ? `${binDir}${delimiter}${scrubbedEnv.PATH}` : binDir;
+    }
+
     const normalizedAtFiles = normalizeAtFiles(atFiles);
+    const extensionArgs =
+      subagents === 'self' ? ['--no-extensions', '-e', subagentsEntryPath] : ['--no-extensions'];
     const args = [
       '-p',
       '--mode',
@@ -437,7 +776,7 @@ export async function runPiTask({
       resolvedModel,
       ...(resolvedThinking ? ['--thinking', resolvedThinking] : []),
       ...toolArgs,
-      '--no-extensions',
+      ...extensionArgs,
       '--no-mcp',
       '--no-skills',
       '--no-prompt-templates',
@@ -449,7 +788,33 @@ export async function runPiTask({
       resolvedPrompt,
     ];
 
-    child = spawn(snapshot.pi.binary, args, {
+    let spawnCmd = snapshot.pi.binary;
+    let spawnArgs = args;
+    if (sandbox === 'seatbelt') {
+      const runHomeDir = join(runDir, 'home');
+      const runTmpDir = join(runDir, 'tmp');
+      mkdirSync(runHomeDir, { mode: 0o700 });
+      mkdirSync(runTmpDir, { mode: 0o700 });
+      scrubbedEnv.HOME = safeRealpath(runHomeDir);
+      scrubbedEnv.TMPDIR = safeRealpath(runTmpDir);
+
+      const profileText = buildSeatbeltProfile({
+        denyRoots,
+        allowReadFiles,
+        execCwd,
+        runDir,
+        piBinary: snapshot.pi.binary,
+        sourceAgentDir,
+        nodeExecPath: process.execPath,
+        subagents,
+      });
+      const profilePath = join(runDir, 'seatbelt.sb');
+      writeFileSync(profilePath, profileText, { mode: 0o600 });
+      spawnCmd = SEATBELT_BIN;
+      spawnArgs = ['-f', profilePath, snapshot.pi.binary, ...args];
+    }
+
+    child = spawn(spawnCmd, spawnArgs, {
       cwd: execCwd,
       env: scrubbedEnv,
       detached: true,
@@ -485,9 +850,11 @@ export async function runPiTask({
     let peakContextTokens = 0;
     let freshInputTokens = 0;
     let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
     let outputTokens = 0;
     let compactions = 0;
     let costUsd = 0;
+    let subagentRuns = 0;
     let finalText = '';
     let seenAssistantMessageEnd = false;
     let eventError = null;
@@ -518,16 +885,42 @@ export async function runPiTask({
       if (usage && typeof usage === 'object') {
         const inp = Number(usage.input || 0);
         const cacheRead = Number(usage.cacheRead || 0);
+        const cacheWrite = Number(usage.cacheWrite || 0);
         const out = Number(usage.output || 0);
-        const contextTokens = inp + cacheRead;
+        const contextTokens = inp + cacheRead + cacheWrite;
         if (contextTokens > peakContextTokens) {
           peakContextTokens = contextTokens;
         }
         freshInputTokens += inp;
         cacheReadTokens += cacheRead;
+        cacheWriteTokens += cacheWrite;
         outputTokens += out;
         costUsd += extractCostUsd(usage);
       }
+    };
+
+    const recordSubagentDetails = (details) => {
+      if (!details || typeof details !== 'object') return;
+      const hasStats =
+        typeof details.input === 'number' ||
+        typeof details.output === 'number' ||
+        typeof details.cacheRead === 'number' ||
+        typeof details.cacheWrite === 'number' ||
+        typeof details.cost === 'number' ||
+        (details.cost && typeof details.cost === 'object') ||
+        typeof details.turnCount === 'number';
+      if (!hasStats) return;
+
+      freshInputTokens += Number(details.input || 0);
+      cacheReadTokens += Number(details.cacheRead || 0);
+      cacheWriteTokens += Number(details.cacheWrite || 0);
+      outputTokens += Number(details.output || 0);
+      if (typeof details.cost === 'number' && Number.isFinite(details.cost)) {
+        costUsd += details.cost;
+      } else if (details.cost && typeof details.cost === 'object') {
+        costUsd += extractCostUsd({ cost: details.cost });
+      }
+      subagentRuns += 1;
     };
 
     const rl = readline.createInterface({
@@ -549,6 +942,18 @@ export async function runPiTask({
       if (event.type === 'message_end' && event.message?.role === 'assistant') {
         seenAssistantMessageEnd = true;
         recordAssistantMessage(event.message);
+      } else if (
+        event.type === 'message_end' &&
+        event.message?.role === 'custom' &&
+        event.message?.customType === 'subagent-result'
+      ) {
+        recordSubagentDetails(event.message.details);
+      } else if (
+        event.type === 'tool_execution_end' &&
+        event.toolName === 'Agent' &&
+        !event.isError
+      ) {
+        recordSubagentDetails(event.result?.details);
       } else if (
         event.type === 'turn_end' &&
         !seenAssistantMessageEnd &&
@@ -618,11 +1023,15 @@ export async function runPiTask({
       actualProvider: actualProvider || 'magpie',
       actualModel: actualModel || resolvedModel,
       actualThinking: actualThinking || resolvedThinking,
+      piVersion: snapshot.pi.version || null,
+      subagentsMode: subagents,
+      subagentRuns,
       stopReason,
       turns,
       peakContextTokens,
       freshInputTokens,
       cacheReadTokens,
+      cacheWriteTokens,
       outputTokens,
       compactions,
       costUsd: roundedCostUsd,

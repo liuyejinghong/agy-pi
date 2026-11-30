@@ -58,7 +58,35 @@ node "$AGY_PI" review \
 - Defaults to `defaultReviewer` and its configured `effectiveThinking` from `~/.config/agy-pi/profiles.json`.
 - For long briefs, write the prompt to a temporary file and pass `--prompt-file <path>` to avoid shell quoting issues.
 
-### 4. Closed-Book Benchmark Matrix (`bench`)
+### 4. In-Place Execution Runner (`exec`)
+
+```bash
+node "$AGY_PI" exec \
+  --cwd <dir> \
+  [--model <id>] \
+  [--thinking <low|medium|high|xhigh|max>] \
+  [--prompt-file <path>] \
+  [--tools <csv|none>] \
+  [--subagents off|self] \
+  [--sandbox none|seatbelt] \
+  [--deny-root <path>...] \
+  [--allow-read-file <path>...] \
+  [--base-url <url>] \
+  [--no-context-files|--context-files] \
+  [--allow-images] \
+  [--timeout-sec <N>] \
+  [--json] \
+  [prompt]
+```
+
+- Runs `pi` in-place inside `--cwd <dir>` (no workspace copy) using isolated copied `auth.json`/`models.json` (`0600`), an empty `agents/` directory, and a `python -> python3` shim in `runDir/bin`.
+- Uses `--no-context-files` by default (pass `--context-files` to opt in).
+- `--tools <csv|none>` sets the tool allowlist (default `read,bash,edit,write,grep,find,ls`; `none` passes `--no-tools`).
+- `--base-url <url>` rewrites `providers.magpie.baseUrl` in the isolated `models.json` copy.
+- `--sandbox seatbelt` (macOS) wraps `pi` in `/usr/bin/sandbox-exec` denying `--deny-root` paths and outbound non-localhost network while allowing `--cwd`, `runDir`, `pi` runtime, and `--allow-read-file` literals.
+- `--subagents self` explicitly loads `pi-subagents-lite` with an isolated `subagents-lite.json` (self-model inheritance, no implicit context/extensions/skills, concurrency 2) and rolls subagent token/cost usage into JSON telemetry (`cacheWriteTokens`, `piVersion`, `subagentsMode`, `subagentRuns`).
+
+### 5. Closed-Book Benchmark Matrix (`bench`)
 
 ```bash
 node "$AGY_PI" bench \
@@ -79,7 +107,7 @@ node "$AGY_PI" bench \
 - `--bench-kind edit` initializes a temporary git repo in the isolated copy, enables edit tools, and returns a clean `git diff` per model without touching the source directory.
 - Always pass `--json` so you receive structured per-model outputs (`actualModel`, `actualThinking`, `finalText`, `diff`, `turns`, `peakContextTokens`, `outputTokens`, `costUsd`, `durationMs`, `stopReason`) for Gemini to grade as an independent judge.
 
-### 5. Local Profile Management (`config`)
+### 6. Local Profile Management (`config`)
 
 ```bash
 node "$AGY_PI" config set-default <model-id>

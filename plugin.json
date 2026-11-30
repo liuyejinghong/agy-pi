@@ -1,7 +1,7 @@
 {
   "name": "agy-pi",
   "displayName": "Agy Pi",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Magpie-synced Pi model manager side panel, clean-room read-only adversarial reviewer, and closed-book benchmark runner for Antigravity.",
   "logo": "assets/logo.svg",
   "author": {

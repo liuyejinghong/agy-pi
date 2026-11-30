@@ -18,6 +18,8 @@ Magpie-synced Pi model manager side panel, clean-room read-only adversarial revi
 - **Closed-Book Benchmark Runner** / **闭卷多模型对比评测**
   - Copies `--task-dir` (excluding `.git` and `node_modules`) into isolated temp workspaces per model with `--no-context-files` by default.
   - Supports both `review` (read-only) and `edit` (temp git repo with clean `git diff` capture) modes, emitting structured JSON for downstream grading.
+- **Sandboxed In-Place Exec Mode (`exec`)** / **原地沙箱执行模式**
+  - Runs `pi` directly inside `--cwd <dir>` with isolated copied `auth.json`/`models.json` (`0600`), optional `--base-url` override, configurable `--tools <csv|none>`, controlled `--subagents self` (with token/cost rollup), and optional macOS Seatbelt (`--sandbox seatbelt` + `--deny-root` / `--allow-read-file`).
 
 ---
 
@@ -91,7 +93,18 @@ node "$AGY_PI" bench \
   --json \
   "Identify all correctness bugs in this module with file:line citations."
 
-# 5. Update ~/.config/agy-pi/profiles.json from the CLI
+# 5. Run in-place exec mode with optional Seatbelt sandbox and controlled subagents
+node "$AGY_PI" exec \
+  --cwd ./sandbox-workdir \
+  --model channel-a/model-pro \
+  --tools read,bash,edit,write,grep,find,ls \
+  --subagents off \
+  --sandbox seatbelt \
+  --deny-root "$HOME" \
+  --json \
+  "Fix the failing unit test in this directory."
+
+# 6. Update ~/.config/agy-pi/profiles.json from the CLI
 node "$AGY_PI" config set-default channel-a/model-pro
 node "$AGY_PI" config set-thinking channel-a/model-pro high
 node "$AGY_PI" config enable free/smoke-model

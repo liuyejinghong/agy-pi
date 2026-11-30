@@ -14,6 +14,7 @@ Usage:
   agy-pi status [--json]
   agy-pi ping [--model <id>] [--thinking <lv>] [--timeout-sec <n>] [--json]
   agy-pi review [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n>] [--json] [prompt]
+  agy-pi exec --cwd <dir> [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
   agy-pi bench --task-dir <dir> [--bench-kind review|edit] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n>] [--json] [prompt]
   agy-pi config set-default <modelId> [--json]
   agy-pi config set-thinking <modelId> <level> [--json]
@@ -226,6 +227,67 @@ async function cmdReview(argv) {
   return 0;
 }
 
+async function cmdExec(argv) {
+  const { opts, positionals } = parseArgs(argv, {
+    valueFlags: [
+      'model',
+      'thinking',
+      'cwd',
+      'prompt-file',
+      'timeout-sec',
+      'tools',
+      'subagents',
+      'sandbox',
+      'base-url',
+    ],
+    multiValueFlags: ['deny-root', 'allow-read-file'],
+    boolFlags: ['no-context-files', 'context-files', 'allow-images', 'json', 'help'],
+  });
+  if (opts.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  if (!opts.cwd) {
+    throw new Error('exec requires --cwd <dir>.');
+  }
+
+  const prompt = await resolvePromptText(opts, positionals);
+  if (!prompt) {
+    throw new Error('exec requires a prompt argument, --prompt-file, or stdin.');
+  }
+
+  const timeoutSec = parsePositiveNumber(opts['timeout-sec'], 'timeout-sec') ?? 300;
+  const allowContextFiles = Boolean(opts['context-files']) && !opts['no-context-files'];
+
+  const result = await runPiTask({
+    mode: 'exec',
+    modelId: opts.model,
+    thinking: opts.thinking,
+    prompt,
+    cwd: opts.cwd,
+    tools: opts.tools,
+    subagents: opts.subagents || 'off',
+    sandbox: opts.sandbox || 'none',
+    denyRoots: opts['deny-root'],
+    allowReadFiles: opts['allow-read-file'],
+    baseUrl: opts['base-url'],
+    allowContextFiles,
+    allowImages: Boolean(opts['allow-images']),
+    timeoutSec,
+  });
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  } else {
+    process.stdout.write(`${result.finalText}\n`);
+    process.stderr.write(
+      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+    );
+  }
+  return 0;
+}
+
 async function cmdBench(argv) {
   const { opts, positionals } = parseArgs(argv, {
     valueFlags: ['task-dir', 'bench-kind', 'models', 'concurrency', 'prompt-file', 'timeout-sec'],
@@ -376,6 +438,9 @@ async function main() {
       case 'review':
         code = await cmdReview(rest);
         break;
+      case 'exec':
+        code = await cmdExec(rest);
+        break;
       case 'bench':
         code = await cmdBench(rest);
         break;
@@ -389,7 +454,9 @@ async function main() {
   } catch (err) {
     const message = err?.message || String(err);
     if (wantJson) {
-      process.stdout.write(JSON.stringify({ ok: false, error: message }) + '\n');
+      process.stdout.write(
+        JSON.stringify({ ...(err?.result || {}), ok: false, error: message }) + '\n'
+      );
     } else {
       process.stderr.write(`Error: ${message}\n`);
     }

@@ -10,17 +10,25 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-import { reapDeadRuns, runBenchMatrix, runPiTask } from '../core/runner.mjs';
+import {
+  buildSeatbeltProfile,
+  reapDeadRuns,
+  runBenchMatrix,
+  runPiTask,
+} from '../core/runner.mjs';
+
+const CLI_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/agy-pi.mjs');
 
 function writeFakePiScript(scriptPath) {
   const script = `#!/usr/bin/env node
-import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 const modelIdx = args.indexOf('--model');
@@ -42,12 +50,76 @@ if (prompt.includes('TRIGGER_HANG')) {
   const agentDir = process.env.PI_CODING_AGENT_DIR || '';
   const settingsPath = join(agentDir, 'settings.json');
   const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null;
-  const authSymlink = existsSync(join(agentDir, 'auth.json'))
-    ? lstatSync(join(agentDir, 'auth.json')).isSymbolicLink()
-    : false;
-  const modelsSymlink = existsSync(join(agentDir, 'models.json'))
-    ? lstatSync(join(agentDir, 'models.json')).isSymbolicLink()
-    : false;
+  const authPath = join(agentDir, 'auth.json');
+  const modelsPath = join(agentDir, 'models.json');
+  const authLstat = existsSync(authPath) ? lstatSync(authPath) : null;
+  const modelsLstat = existsSync(modelsPath) ? lstatSync(modelsPath) : null;
+  const authSymlink = authLstat ? authLstat.isSymbolicLink() : false;
+  const modelsSymlink = modelsLstat ? modelsLstat.isSymbolicLink() : false;
+  const authMode = authLstat ? authLstat.mode & 0o777 : null;
+  const modelsMode = modelsLstat ? modelsLstat.mode & 0o777 : null;
+  const modelsJson = existsSync(modelsPath) ? JSON.parse(readFileSync(modelsPath, 'utf8')) : null;
+  const agentsDirPath = join(agentDir, 'agents');
+  const agentsDirEmpty = existsSync(agentsDirPath) && readdirSync(agentsDirPath).length === 0;
+  const subagentsCfgPath = join(agentDir, 'subagents-lite.json');
+  const subagentsLiteConfig = existsSync(subagentsCfgPath)
+    ? JSON.parse(readFileSync(subagentsCfgPath, 'utf8'))
+    : null;
+  const firstPathEntry = (process.env.PATH || '').split(delimiter)[0] || '';
+  const pythonShimPath = firstPathEntry ? join(firstPathEntry, 'python') : '';
+  const pythonShimExists = Boolean(pythonShimPath && existsSync(pythonShimPath));
+
+  const tryRead = (target) => {
+    try {
+      return { ok: true, content: readFileSync(target, 'utf8') };
+    } catch (err) {
+      return { ok: false, code: err?.code || String(err) };
+    }
+  };
+
+  const tryListDir = (target) => {
+    try {
+      return { ok: true, count: readdirSync(target).length };
+    } catch (err) {
+      return { ok: false, code: err?.code || String(err) };
+    }
+  };
+
+  const tryWriteRead = (dirPath, fileName, text) => {
+    try {
+      const full = join(dirPath, fileName);
+      writeFileSync(full, text);
+      return { ok: true, content: readFileSync(full, 'utf8'), path: full };
+    } catch (err) {
+      return { ok: false, code: err?.code || String(err) };
+    }
+  };
+
+  let probe = null;
+  if (prompt.includes('TRIGGER_PROBE:')) {
+    const payload = prompt.slice(prompt.indexOf('TRIGGER_PROBE:') + 'TRIGGER_PROBE:'.length);
+    const req = JSON.parse(payload);
+    let pythonTempdir = null;
+    if (req.checkPythonTemp && pythonShimExists) {
+      const py = spawnSync(pythonShimPath, ['-c', 'import tempfile; print(tempfile.gettempdir())'], {
+        encoding: 'utf8',
+      });
+      pythonTempdir = { status: py.status, stdout: (py.stdout || '').trim(), stderr: (py.stderr || '').trim() };
+    }
+    probe = {
+      modelsReadable: Boolean(modelsJson?.providers?.magpie?.baseUrl),
+      homeList: req.homeDir ? tryListDir(req.homeDir) : null,
+      hostTmpList: req.hostTmpDir ? tryListDir(req.hostTmpDir) : null,
+      deniedFile: req.deniedFile ? tryRead(req.deniedFile) : null,
+      allowedFile: req.allowedFile ? tryRead(req.allowedFile) : null,
+      envHome: process.env.HOME || null,
+      envTmpdir: process.env.TMPDIR || null,
+      runDirReal: realpathSync(join(agentDir, '..')),
+      envHomeWritable: process.env.HOME ? tryWriteRead(process.env.HOME, 'probe-home.txt', 'home-ok\\n') : null,
+      envTmpWritable: process.env.TMPDIR ? tryWriteRead(process.env.TMPDIR, 'probe-tmp.txt', 'tmp-ok\\n') : null,
+      pythonTempdir,
+    };
+  }
 
   if (prompt.includes('TRIGGER_EDIT')) {
     writeFileSync(join(process.cwd(), 'hello.txt'), 'updated content\\n');
@@ -68,11 +140,29 @@ if (prompt.includes('TRIGGER_HANG')) {
       no_proxy: process.env.no_proxy,
       SECRET_LEAK: process.env.SUPER_SECRET_TOKEN || null,
       PI_CODING_AGENT_DIR: agentDir,
+      PATH_HEAD: firstPathEntry,
     },
     authSymlink,
     modelsSymlink,
+    authMode,
+    modelsMode,
+    modelsBaseUrl: modelsJson?.providers?.magpie?.baseUrl || null,
+    modelBaseUrls: Array.isArray(modelsJson?.providers?.magpie?.models)
+      ? Object.fromEntries(
+          modelsJson.providers.magpie.models
+            .filter((m) => m && typeof m === 'object' && 'baseUrl' in m)
+            .map((m) => [m.id, m.baseUrl])
+        )
+      : {},
+    agentsDirEmpty,
+    subagentsLiteConfig,
+    pythonShimExists,
     settings,
+    probe,
   };
+
+  const emitCacheWrite = prompt.includes('TRIGGER_CACHE_WRITE');
+  const emitSubagents = prompt.includes('TRIGGER_SUBAGENT');
 
   // Emit two assistant turns + one compaction event to verify aggregation
   const turn1 = {
@@ -87,8 +177,9 @@ if (prompt.includes('TRIGGER_HANG')) {
       usage: {
         input: 1000,
         cacheRead: 200,
+        ...(emitCacheWrite ? { cacheWrite: 300 } : {}),
         output: 50,
-        cost: { input: 0.001, output: 0.002, cacheRead: 0.0001, cacheWrite: 0, total: 0.0031 },
+        cost: { input: 0.001, output: 0.002, cacheRead: 0.0001, cacheWrite: emitCacheWrite ? 0.0005 : 0, total: emitCacheWrite ? 0.0036 : 0.0031 },
       },
     },
   };
@@ -108,8 +199,9 @@ if (prompt.includes('TRIGGER_HANG')) {
       usage: {
         input: 400,
         cacheRead: 1500,
+        ...(emitCacheWrite ? { cacheWrite: 150 } : {}),
         output: 80,
-        cost: { input: 0.0004, output: 0.0032, cacheRead: 0.0002, cacheWrite: 0, total: 0.0038 },
+        cost: { input: 0.0004, output: 0.0032, cacheRead: 0.0002, cacheWrite: emitCacheWrite ? 0.0002 : 0, total: emitCacheWrite ? 0.004 : 0.0038 },
       },
     },
   };
@@ -117,6 +209,62 @@ if (prompt.includes('TRIGGER_HANG')) {
 
   process.stdout.write(JSON.stringify({ type: 'session', version: 3 }) + '\\n');
   process.stdout.write(JSON.stringify(turn1) + '\\n');
+  if (emitSubagents) {
+    // Foreground Agent tool completion with stats
+    process.stdout.write(JSON.stringify({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-fg-1',
+      toolName: 'Agent',
+      isError: false,
+      result: {
+        content: [{ type: 'text', text: 'subagent done' }],
+        details: {
+          type: 'Explore',
+          description: 'scan files',
+          turnCount: 2,
+          input: 300,
+          output: 120,
+          cacheRead: 50,
+          cacheWrite: 25,
+          cost: 0.0015,
+        },
+      },
+    }) + '\\n');
+    // Background Agent launch (no stats yet — must NOT be counted)
+    process.stdout.write(JSON.stringify({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-bg-1',
+      toolName: 'Agent',
+      isError: false,
+      result: {
+        content: [{ type: 'text', text: '[Agent running]' }],
+        details: {
+          type: 'Explore',
+          description: 'bg scan',
+          agentId: 'abc12345',
+          status: 'running',
+        },
+      },
+    }) + '\\n');
+    // Background Agent completion nudge (with stats — counted once)
+    process.stdout.write(JSON.stringify({
+      type: 'message_end',
+      message: {
+        role: 'custom',
+        customType: 'subagent-result',
+        content: 'bg done',
+        details: {
+          type: 'Explore',
+          description: 'bg scan',
+          status: 'completed',
+          turnCount: 1,
+          input: 100,
+          output: 40,
+          cost: 0.0005,
+        },
+      },
+    }) + '\\n');
+  }
   process.stdout.write(JSON.stringify(compact) + '\\n');
   process.stdout.write(JSON.stringify(turn2) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'turn_end', message: turn2.message, toolResults: [] }) + '\\n');
@@ -263,7 +411,7 @@ describe('core/runner.mjs', () => {
     assert.deepEqual(readdirSync(tmpRoot), []);
   });
 
-  it('runs review mode with read-only tools, env scrubbing, symlinks, and @files', async () => {
+  it('runs review mode with read-only tools, env scrubbing, copied auth/models, and @files', async () => {
     const res = await runPiTask({
       mode: 'review',
       prompt: 'Inspect design',
@@ -277,11 +425,17 @@ describe('core/runner.mjs', () => {
     const meta = JSON.parse(res.finalText);
     assert.equal(res.actualModel, 'channel-a/model-pro');
     assert.equal(res.actualThinking, 'high');
+    assert.equal(res.cacheWriteTokens, 0);
+    assert.equal(res.subagentsMode, 'off');
+    assert.equal(res.subagentRuns, 0);
     assert.equal(meta.env.NO_PROXY, '127.0.0.1,localhost');
     assert.equal(meta.env.no_proxy, '127.0.0.1,localhost');
     assert.equal(meta.env.SECRET_LEAK, null);
-    assert.equal(meta.authSymlink, true);
-    assert.equal(meta.modelsSymlink, true);
+    assert.equal(meta.authSymlink, false);
+    assert.equal(meta.modelsSymlink, false);
+    assert.equal(meta.authMode, 0o600);
+    assert.equal(meta.modelsMode, 0o600);
+    assert.equal(meta.agentsDirEmpty, true);
     assert.equal(meta.settings.enableInstallTelemetry, false);
     assert.equal(meta.settings.defaultProjectTrust, 'never');
     assert.equal(meta.settings.images.blockImages, false);
@@ -411,5 +565,339 @@ describe('core/runner.mjs', () => {
     assert.equal(maxMeta.args[maxMeta.args.indexOf('--thinking') + 1], 'max');
     assert.equal(maxMeta.settings.thinkingBudgets.high, 65536);
     assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('accumulates cacheWriteTokens and reports piVersion and python shim', async () => {
+    writeFileSync(join(agentDir, 'install', 'current-version'), '0.87.1\n');
+    const res = await runPiTask({
+      mode: 'review',
+      prompt: 'TRIGGER_CACHE_WRITE measure tokens',
+      cwd: rootDir,
+      tmpRoot,
+    });
+    assert.equal(res.piVersion, '0.87.1');
+    assert.equal(res.freshInputTokens, 1400);
+    assert.equal(res.cacheReadTokens, 1700);
+    assert.equal(res.cacheWriteTokens, 450);
+    assert.equal(res.peakContextTokens, 2050); // max(1000+200+300, 400+1500+150)
+    assert.equal(res.outputTokens, 130);
+    assert.equal(res.costUsd, 0.0076);
+    assert.equal(res.subagentsMode, 'off');
+    assert.equal(res.subagentRuns, 0);
+
+    const meta = JSON.parse(res.finalText);
+    const hasPython3 = spawnSync('which', ['python3']).status === 0;
+    if (hasPython3) {
+      assert.equal(meta.pythonShimExists, true);
+      assert.match(meta.env.PATH_HEAD, /\/bin$/);
+    }
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('runs exec mode in-place inside cwd with configurable tools and context-files defaults', async () => {
+    await assert.rejects(
+      () => runPiTask({ mode: 'exec', prompt: 'missing cwd', tmpRoot }),
+      /cwd is required for exec mode/
+    );
+
+    const execDir = join(rootDir, 'exec-workdir');
+    mkdirSync(execDir, { recursive: true });
+    writeFileSync(join(execDir, 'hello.txt'), 'original\n');
+
+    const editRes = await runPiTask({
+      mode: 'exec',
+      cwd: execDir,
+      tools: 'read,bash,edit,write',
+      prompt: 'TRIGGER_EDIT apply in-place',
+      tmpRoot,
+    });
+    const editMeta = JSON.parse(editRes.finalText);
+    assert.equal(editRes.mode, 'exec');
+    assert.equal(editMeta.args[editMeta.args.indexOf('--tools') + 1], 'read,bash,edit,write');
+    assert.ok(editMeta.args.includes('--no-context-files'));
+    assert.equal(readFileSync(join(execDir, 'hello.txt'), 'utf8'), 'updated content\n');
+    assert.equal(readFileSync(join(execDir, 'added.txt'), 'utf8'), 'brand new file\n');
+
+    const noToolsRes = await runPiTask({
+      mode: 'exec',
+      cwd: execDir,
+      tools: 'none',
+      allowContextFiles: true,
+      prompt: 'Pure reasoning',
+      tmpRoot,
+    });
+    const noToolsMeta = JSON.parse(noToolsRes.finalText);
+    assert.ok(noToolsMeta.args.includes('--no-tools'));
+    assert.equal(noToolsMeta.args.includes('--tools'), false);
+    assert.equal(noToolsMeta.args.includes('--no-context-files'), false);
+    assert.deepEqual(noToolsMeta.settings.defaultTools, []);
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('rewrites provider-level and model-level baseUrl in copied models.json without mutating source', async () => {
+    const execDir = join(rootDir, 'baseurl-workdir');
+    mkdirSync(execDir, { recursive: true });
+
+    const modelsPath = join(agentDir, 'models.json');
+    const origModels = JSON.parse(readFileSync(modelsPath, 'utf8'));
+    origModels.providers.magpie.models.push({
+      id: 'zcode/GLM-5.4',
+      name: 'GLM 5.4',
+      api: 'anthropic-messages',
+      baseUrl: 'http://127.0.0.1:3425',
+      contextWindow: 200000,
+      cost: { input: 1, output: 4 },
+      reasoning: true,
+      thinkingLevelMap: { high: 'high' },
+    });
+    writeFileSync(modelsPath, JSON.stringify(origModels));
+
+    const res = await runPiTask({
+      mode: 'exec',
+      cwd: execDir,
+      baseUrl: 'http://127.0.0.1:49999/v1',
+      prompt: 'Check rewritten baseUrl',
+      tmpRoot,
+    });
+    const meta = JSON.parse(res.finalText);
+    assert.equal(meta.modelsSymlink, false);
+    assert.equal(meta.modelsMode, 0o600);
+    assert.equal(meta.modelsBaseUrl, 'http://127.0.0.1:49999/v1');
+    assert.deepEqual(meta.modelBaseUrls, { 'zcode/GLM-5.4': 'http://127.0.0.1:49999/v1' });
+
+    const srcModels = JSON.parse(readFileSync(modelsPath, 'utf8'));
+    assert.equal(srcModels.providers.magpie.baseUrl, 'http://127.0.0.1:3425/v1');
+    assert.equal(
+      srcModels.providers.magpie.models.find((m) => m.id === 'zcode/GLM-5.4')?.baseUrl,
+      'http://127.0.0.1:3425'
+    );
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('generates macOS Seatbelt profile with denyRoots, metadata ancestors, read carve-outs, and network rules', () => {
+    const denyA = join(rootDir, 'deny-home');
+    const allowFile = join(denyA, 'allowed.txt');
+    const execCwd = join(rootDir, 'cwd');
+    const runDir = join(rootDir, 'run-1');
+    const fakeNodeUnderDeny = join(denyA, 'nvm', 'v22', 'bin', 'node');
+    mkdirSync(dirname(fakeNodeUnderDeny), { recursive: true });
+    mkdirSync(execCwd, { recursive: true });
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(allowFile, 'ok\n');
+    writeFileSync(fakeNodeUnderDeny, '');
+
+    const profile = buildSeatbeltProfile({
+      denyRoots: [denyA, denyA],
+      allowReadFiles: [allowFile],
+      execCwd,
+      runDir,
+      piBinary: fakeBin,
+      sourceAgentDir: agentDir,
+      nodeExecPath: fakeNodeUnderDeny,
+      subagents: 'self',
+    });
+
+    assert.ok(profile.startsWith('(version 1)\n(allow default)\n'));
+    assert.match(profile, /\(deny file-read\* file-write\* \(subpath ".*deny-home"\)\)/);
+    assert.match(profile, /\(allow file-read-metadata /);
+    assert.match(profile, /\(allow file-read\* /);
+    assert.match(profile, /install"\)/);
+    assert.match(profile, /nvm\/v22"\)/);
+    assert.match(profile, /npm"\)/);
+    assert.match(profile, /allowed\.txt"\)/);
+    assert.match(profile, /\(allow file-read\* file-write\* \(subpath ".*cwd"\) \(subpath ".*run-1"\)\)/);
+    assert.ok(profile.includes('(deny network-outbound)'));
+    assert.ok(profile.includes('(allow network-outbound (remote ip "localhost:*"))'));
+    assert.ok(profile.includes('(allow network-outbound (remote unix-socket))'));
+
+    const noNpmProfile = buildSeatbeltProfile({
+      denyRoots: [denyA],
+      execCwd,
+      runDir,
+      piBinary: fakeBin,
+      sourceAgentDir: agentDir,
+      nodeExecPath: '/usr/local/bin/node',
+      subagents: 'off',
+    });
+    assert.equal(noNpmProfile.includes('npm")'), false);
+    assert.equal(noNpmProfile.includes('(subpath "/usr/local")'), false);
+  });
+
+  it(
+    'enforces real macOS Seatbelt denying host $HOME and $TMPDIR while isolating HOME/TMPDIR inside runDir',
+    { skip: process.platform !== 'darwin' },
+    async () => {
+      const execDir = join(rootDir, 'seatbelt-cwd');
+      const secretDir = join(rootDir, 'seatbelt-secret');
+      mkdirSync(execDir, { recursive: true });
+      mkdirSync(secretDir, { recursive: true });
+      const deniedFile = join(secretDir, 'blocked.txt');
+      const allowedFile = join(secretDir, 'allowed.txt');
+      writeFileSync(deniedFile, 'secret-data\n');
+      writeFileSync(allowedFile, 'allowed-data\n');
+
+      const hostHome = homedir();
+      const hostTmp = tmpdir();
+      const probeReq = JSON.stringify({
+        homeDir: hostHome,
+        hostTmpDir: hostTmp,
+        deniedFile,
+        allowedFile,
+        checkPythonTemp: true,
+      });
+
+      const res = await runPiTask({
+        mode: 'exec',
+        cwd: execDir,
+        sandbox: 'seatbelt',
+        denyRoots: [hostHome, hostTmp, '/private/tmp', '/private/var/tmp', secretDir],
+        allowReadFiles: [allowedFile],
+        baseUrl: 'http://127.0.0.1:45555/v1',
+        prompt: `TRIGGER_EDIT TRIGGER_PROBE:${probeReq}`,
+        tmpRoot,
+      });
+
+      const meta = JSON.parse(res.finalText);
+      assert.equal(meta.modelsBaseUrl, 'http://127.0.0.1:45555/v1');
+      assert.equal(meta.probe.modelsReadable, true);
+      assert.equal(meta.probe.homeList.ok, false);
+      assert.match(meta.probe.homeList.code, /EPERM|EACCES/);
+      assert.equal(meta.probe.hostTmpList.ok, false);
+      assert.match(meta.probe.hostTmpList.code, /EPERM|EACCES/);
+      assert.equal(meta.probe.deniedFile.ok, false);
+      assert.match(meta.probe.deniedFile.code, /EPERM|EACCES/);
+      assert.equal(meta.probe.allowedFile.ok, true);
+      assert.equal(meta.probe.allowedFile.content, 'allowed-data\n');
+      assert.equal(meta.probe.envHome, join(meta.probe.runDirReal, 'home'));
+      assert.equal(meta.probe.envTmpdir, join(meta.probe.runDirReal, 'tmp'));
+      assert.notEqual(meta.probe.envHome, hostHome);
+      assert.notEqual(meta.probe.envTmpdir, hostTmp);
+      assert.equal(meta.probe.envHomeWritable.ok, true);
+      assert.equal(meta.probe.envHomeWritable.content, 'home-ok\n');
+      assert.equal(meta.probe.envTmpWritable.ok, true);
+      assert.equal(meta.probe.envTmpWritable.content, 'tmp-ok\n');
+      if (meta.probe.pythonTempdir) {
+        assert.equal(meta.probe.pythonTempdir.status, 0, meta.probe.pythonTempdir.stderr);
+        assert.equal(meta.probe.pythonTempdir.stdout, join(meta.probe.runDirReal, 'tmp'));
+      }
+      assert.equal(readFileSync(join(execDir, 'hello.txt'), 'utf8'), 'updated content\n');
+      assert.deepEqual(readdirSync(tmpRoot), []);
+    }
+  );
+
+  it('configures --subagents self with subagents-lite.json and rolls up subagent tokens and cost', async () => {
+    const execDir = join(rootDir, 'subagent-cwd');
+    mkdirSync(execDir, { recursive: true });
+
+    // Missing pi-subagents-lite must fail fast
+    await assert.rejects(
+      () =>
+        runPiTask({
+          mode: 'exec',
+          cwd: execDir,
+          subagents: 'self',
+          prompt: 'Should fail without extension',
+          tmpRoot,
+        }),
+      /pi-subagents-lite entry not found/
+    );
+
+    const extEntry = join(agentDir, 'npm', 'node_modules', 'pi-subagents-lite', 'src', 'index.ts');
+    mkdirSync(dirname(extEntry), { recursive: true });
+    writeFileSync(extEntry, 'export default function() {}\n');
+
+    const res = await runPiTask({
+      mode: 'exec',
+      cwd: execDir,
+      tools: 'read,bash,edit,write',
+      subagents: 'self',
+      prompt: 'TRIGGER_SUBAGENT delegate exploration',
+      tmpRoot,
+    });
+
+    const meta = JSON.parse(res.finalText);
+    assert.deepEqual(meta.subagentsLiteConfig, {
+      agent: {
+        default: null,
+        includeContextFiles: false,
+        loadExtensionsImplicitly: false,
+        loadSkillsImplicitly: false,
+      },
+      concurrency: {
+        default: 2,
+      },
+    });
+    assert.equal(meta.agentsDirEmpty, true);
+    assert.ok(meta.args.includes('--no-extensions'));
+    assert.equal(meta.args[meta.args.indexOf('-e') + 1], extEntry);
+    assert.equal(
+      meta.args[meta.args.indexOf('--tools') + 1],
+      'read,bash,edit,write,Agent,StopAgent,AgentStatus'
+    );
+    assert.deepEqual(meta.settings.defaultTools, ['read', 'bash', 'edit', 'write']);
+
+    // Parent: input=1400, cacheRead=1700, cacheWrite=0, output=130, cost=0.0069
+    // Foreground subagent: input=300, cacheRead=50, cacheWrite=25, output=120, cost=0.0015
+    // Background subagent (counted once on subagent-result, not on launch): input=100, output=40, cost=0.0005
+    assert.equal(res.subagentsMode, 'self');
+    assert.equal(res.subagentRuns, 2);
+    assert.equal(res.freshInputTokens, 1800);
+    assert.equal(res.cacheReadTokens, 1750);
+    assert.equal(res.cacheWriteTokens, 25);
+    assert.equal(res.outputTokens, 290);
+    assert.equal(res.costUsd, 0.0089);
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('wires agy-pi exec CLI flags into runPiTask and outputs JSON', () => {
+    const execDir = join(rootDir, 'cli-exec-cwd');
+    const secretDir = join(rootDir, 'cli-secret');
+    mkdirSync(execDir, { recursive: true });
+    mkdirSync(secretDir, { recursive: true });
+    const allowFile = join(secretDir, 'allow.txt');
+    writeFileSync(allowFile, 'cli-ok\n');
+
+    const promptFile = join(rootDir, 'prompt.txt');
+    writeFileSync(promptFile, 'CLI exec check\n');
+
+    const proc = spawnSync(
+      process.execPath,
+      [
+        CLI_BIN,
+        'exec',
+        '--cwd',
+        execDir,
+        '--model',
+        'channel-a/model-pro',
+        '--thinking',
+        'medium',
+        '--prompt-file',
+        promptFile,
+        '--tools',
+        'read,grep',
+        '--base-url',
+        'http://127.0.0.1:41234/v1',
+        '--deny-root',
+        secretDir,
+        '--allow-read-file',
+        allowFile,
+        '--json',
+      ],
+      {
+        env: { ...process.env },
+        encoding: 'utf8',
+      }
+    );
+
+    assert.equal(proc.status, 0, proc.stderr || proc.stdout);
+    const res = JSON.parse(proc.stdout);
+    assert.equal(res.ok, true);
+    assert.equal(res.mode, 'exec');
+    assert.equal(res.actualModel, 'channel-a/model-pro');
+    assert.equal(res.actualThinking, 'medium');
+    const meta = JSON.parse(res.finalText);
+    assert.equal(meta.modelsBaseUrl, 'http://127.0.0.1:41234/v1');
+    assert.equal(meta.args[meta.args.indexOf('--tools') + 1], 'read,grep');
+    assert.ok(meta.args.includes('--no-context-files'));
   });
 });
