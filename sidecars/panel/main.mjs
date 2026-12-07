@@ -1,14 +1,23 @@
 /**
  * Agy Pi sidecar panel backend.
  *
- * Serves the zero-dependency panel UI and exposes state, profile mutation,
- * and connectivity-test endpoints backed by core/catalog.mjs and core/runner.mjs.
+ * Serves the zero-dependency 3-Tab panel UI (Workers, Models & Runtimes, Usage)
+ * backed by core/catalog.mjs, core/presets.mjs, core/jobs.mjs, and core/runner.mjs.
+ * Read-only GET endpoints never mutate job state or run GC.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { getFullState, applyProfileAction } from '../../core/catalog.mjs';
+import {
+  closeJob,
+  listJobs,
+  queryUsageSummary,
+  readJobDetail,
+  stopJob,
+} from '../../core/jobs.mjs';
+import { getPresetSummaries } from '../../core/presets.mjs';
 import { runPiTask } from '../../core/runner.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -51,7 +60,11 @@ app.api(
   '/api/state',
   async (data) => {
     try {
-      return await getFullState({ force: data?.force === '1' });
+      const state = await getFullState({ force: data?.force === '1' });
+      return {
+        ...state,
+        presets: getPresetSummaries(),
+      };
     } catch (err) {
       return {
         ready: false,
@@ -67,7 +80,11 @@ app.api(
   async (data) => {
     try {
       applyProfileAction(data || {});
-      return await getFullState({ force: true });
+      const state = await getFullState({ force: true });
+      return {
+        ...state,
+        presets: getPresetSummaries(),
+      };
     } catch (err) {
       return {
         ready: false,
@@ -114,6 +131,97 @@ app.api(
     }
   },
   'POST'
+);
+
+// Strictly read-only worker telemetry endpoints (no disk mutation, no GC)
+app.api(
+  '/api/workers',
+  async (data) => {
+    try {
+      const includeClosed = data?.all === '1';
+      return { ok: true, ...listJobs({ includeClosed }) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+  'GET'
+);
+
+app.api(
+  '/api/workers/detail',
+  async (data) => {
+    try {
+      const jobId = typeof data?.jobId === 'string' ? data.jobId.trim() : '';
+      if (!jobId) {
+        return { ok: false, error: 'Missing jobId.' };
+      }
+      return { ok: true, ...readJobDetail(jobId, { tailEvents: 40 }) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+  'GET'
+);
+
+app.api(
+  '/api/workers/stop',
+  async (data) => {
+    try {
+      const jobId = typeof data?.jobId === 'string' ? data.jobId.trim() : '';
+      if (!jobId) {
+        return { ok: false, error: 'Missing jobId.' };
+      }
+      return stopJob(jobId);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+  'POST'
+);
+
+app.api(
+  '/api/workers/close',
+  async (data) => {
+    try {
+      const jobId = typeof data?.jobId === 'string' ? data.jobId.trim() : '';
+      if (!jobId) {
+        return { ok: false, error: 'Missing jobId.' };
+      }
+      return closeJob(jobId, { force: Boolean(data?.force) });
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+  'POST'
+);
+
+app.api(
+  '/api/usage',
+  async (data) => {
+    try {
+      const days = Number(data?.days);
+      const validDays = Number.isFinite(days) && days > 0 ? Math.min(365, days) : 7;
+      return { ok: true, ...queryUsageSummary({ days: validDays }) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+  'GET'
 );
 
 app.run();

@@ -21,6 +21,7 @@ import { performance } from 'node:perf_hooks';
 import readline from 'node:readline';
 
 import { getCatalogSnapshot, resolvePiAgentDir } from './catalog.mjs';
+import { computeCompactionSettings } from './presets.mjs';
 
 export const DEFAULT_TMP_ROOT = join(tmpdir(), 'agy-pi-runs');
 
@@ -120,17 +121,74 @@ export function reapDeadRuns(tmpRoot = DEFAULT_TMP_ROOT) {
   return { reaped, remaining };
 }
 
-function buildScrubbedEnv(agentDir) {
+const PROXY_ENV_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']);
+
+function mergeNoProxy(existing) {
+  const parts = String(existing || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const host of ['127.0.0.1', 'localhost']) {
+    if (!parts.includes(host)) parts.push(host);
+  }
+  return parts.join(',');
+}
+
+export function buildScrubbedEnv(agentDir, { stripProxy = false } = {}) {
   const env = {};
   for (const key of ALLOWED_ENV_KEYS) {
+    if (stripProxy && PROXY_ENV_KEYS.has(key)) continue;
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
     }
   }
   env.PI_CODING_AGENT_DIR = agentDir;
-  env.NO_PROXY = '127.0.0.1,localhost';
-  env.no_proxy = '127.0.0.1,localhost';
+  const noProxyVal = stripProxy
+    ? '127.0.0.1,localhost'
+    : mergeNoProxy(process.env.NO_PROXY || process.env.no_proxy || '');
+  env.NO_PROXY = noProxyVal;
+  env.no_proxy = noProxyVal;
   return env;
+}
+
+export function copySanitizedAuth(sourceAgentDir, targetAgentDir) {
+  const srcPath = join(sourceAgentDir, 'auth.json');
+  if (!existsSync(srcPath)) return false;
+  const dstPath = join(targetAgentDir, 'auth.json');
+  try {
+    const raw = JSON.parse(readFileSync(srcPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('auth.json top-level value must be a JSON object.');
+    }
+    const sanitized = {};
+    for (const [provider, entry] of Object.entries(raw)) {
+      if (!entry || typeof entry !== 'object') {
+        sanitized[provider] = entry;
+        continue;
+      }
+      const isRotatingOAuth =
+        entry.type === 'oauth' ||
+        typeof entry.refresh === 'string' ||
+        typeof entry.refresh_token === 'string' ||
+        typeof entry.refreshToken === 'string';
+      if (isRotatingOAuth) {
+        continue;
+      }
+      sanitized[provider] = entry;
+    }
+    writeFileSync(dstPath, JSON.stringify(sanitized, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(dstPath, 0o600);
+    return true;
+  } catch (err) {
+    try {
+      rmSync(dstPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw new Error(
+      `Failed to sanitize auth.json (${err instanceof Error ? err.message : String(err)}); refusing to copy raw credentials.`
+    );
+  }
 }
 
 function buildGitEnv() {
@@ -177,7 +235,7 @@ function captureBenchGitDiff(workspaceDir) {
   }
 }
 
-function extractTextFromContent(content) {
+export function extractTextFromContent(content) {
   if (typeof content === 'string') {
     return content;
   }
@@ -193,7 +251,7 @@ function extractTextFromContent(content) {
   return parts.join('\n');
 }
 
-function extractCostUsd(usage) {
+export function extractCostUsd(usage) {
   const cost = usage?.cost;
   if (!cost || typeof cost !== 'object') return 0;
   if (typeof cost.total === 'number' && Number.isFinite(cost.total)) {
@@ -222,9 +280,9 @@ function killProcessGroup(pid, signal) {
   }
 }
 
-const DEFAULT_EXEC_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'];
-const SUBAGENT_EXTENSION_TOOLS = ['Agent', 'StopAgent', 'AgentStatus'];
-const SEATBELT_BIN = '/usr/bin/sandbox-exec';
+export const DEFAULT_EXEC_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'];
+export const SUBAGENT_EXTENSION_TOOLS = ['Agent', 'StopAgent', 'AgentStatus'];
+export const SEATBELT_BIN = '/usr/bin/sandbox-exec';
 
 function normalizeAtFiles(atFiles) {
   if (!Array.isArray(atFiles)) return [];
@@ -236,7 +294,7 @@ function normalizeAtFiles(atFiles) {
     });
 }
 
-function resolveExecutableOnPath(name, pathEnv = process.env.PATH || '') {
+export function resolveExecutableOnPath(name, pathEnv = process.env.PATH || '') {
   for (const dir of String(pathEnv || '').split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, name);
@@ -256,7 +314,7 @@ function resolveExecutableOnPath(name, pathEnv = process.env.PATH || '') {
   return null;
 }
 
-function safeRealpath(targetPath) {
+export function safeRealpath(targetPath) {
   const abs = resolve(targetPath);
   try {
     return realpathSync(abs);
@@ -297,6 +355,9 @@ function collectAncestorDirs(paths) {
 export function buildSeatbeltProfile({
   denyRoots = [],
   allowReadFiles = [],
+  extraRwSubpaths = [],
+  allowedLocalPorts = null,
+  strictSockets = false,
   execCwd,
   runDir,
   piBinary,
@@ -336,6 +397,16 @@ export function buildSeatbeltProfile({
     allowReadRealSet.add(real);
   }
 
+  const extraRwEntries = [];
+  const extraRwRealSet = new Set();
+  for (const dirPath of Array.isArray(extraRwSubpaths) ? extraRwSubpaths : []) {
+    if (typeof dirPath !== 'string' || !dirPath.trim()) continue;
+    const abs = resolve(dirPath.trim());
+    const real = safeRealpath(abs);
+    extraRwEntries.push(abs, real);
+    extraRwRealSet.add(real);
+  }
+
   const ancestorSeeds = [
     execCwdAbs,
     execCwdReal,
@@ -350,6 +421,7 @@ export function buildSeatbeltProfile({
     nodePrefixAbs,
     nodePrefixReal,
     ...allowReadEntries,
+    ...extraRwEntries,
   ];
   if (subagents === 'self') {
     ancestorSeeds.push(npmDirAbs, npmDirReal);
@@ -378,7 +450,7 @@ export function buildSeatbeltProfile({
     addReadFilter(`(literal ${sbQuote(realFile)})`);
   }
 
-  const rwSubpaths = Array.from(new Set([execCwdReal, runDirReal]));
+  const rwSubpaths = Array.from(new Set([execCwdReal, runDirReal, ...extraRwRealSet]));
 
   const lines = ['(version 1)', '(allow default)'];
 
@@ -402,8 +474,21 @@ export function buildSeatbeltProfile({
     `(allow file-read* file-write* ${rwSubpaths.map((p) => `(subpath ${sbQuote(p)})`).join(' ')})`
   );
   lines.push('(deny network-outbound)');
-  lines.push('(allow network-outbound (remote ip "localhost:*"))');
-  lines.push('(allow network-outbound (remote unix-socket))');
+  const validPorts = Array.isArray(allowedLocalPorts)
+    ? Array.from(
+        new Set(allowedLocalPorts.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))
+      )
+    : [];
+  if (validPorts.length > 0) {
+    for (const port of validPorts) {
+      lines.push(`(allow network-outbound (remote ip "localhost:${port}"))`);
+    }
+  } else {
+    lines.push('(allow network-outbound (remote ip "localhost:*"))');
+  }
+  if (!strictSockets) {
+    lines.push('(allow network-outbound (remote unix-socket))');
+  }
 
   return lines.join('\n') + '\n';
 }
@@ -465,7 +550,7 @@ export async function runPiTask({
   baseUrl,
   allowContextFiles,
   allowImages = false,
-  timeoutSec = 300,
+  timeoutSec = 0,
   tmpRoot = DEFAULT_TMP_ROOT,
 } = {}) {
   if (!['ping', 'review', 'bench', 'exec'].includes(mode)) {
@@ -613,13 +698,12 @@ export async function runPiTask({
     mkdirSync(agentDir, { mode: 0o700 });
     mkdirSync(join(agentDir, 'agents'), { mode: 0o700 });
 
-    for (const fileName of ['auth.json', 'models.json']) {
-      const srcPath = join(sourceAgentDir, fileName);
-      if (existsSync(srcPath)) {
-        const dstPath = join(agentDir, fileName);
-        cpSync(srcPath, dstPath, { dereference: true });
-        chmodSync(dstPath, 0o600);
-      }
+    copySanitizedAuth(sourceAgentDir, agentDir);
+    const modelsSrc = join(sourceAgentDir, 'models.json');
+    if (existsSync(modelsSrc)) {
+      const modelsDst = join(agentDir, 'models.json');
+      cpSync(modelsSrc, modelsDst, { dereference: true });
+      chmodSync(modelsDst, 0o600);
     }
 
     if (typeof baseUrl === 'string' && baseUrl.trim()) {
@@ -740,17 +824,15 @@ export async function runPiTask({
       quietStartup: true,
       images: { blockImages: !allowImages },
       defaultTools,
-      compaction: {
-        enabled: true,
-        reserveTokens: 32768,
-        keepRecentTokens: 48000,
-      },
+      compaction: computeCompactionSettings(catalogModel),
     };
     writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', {
       mode: 0o600,
     });
 
-    const scrubbedEnv = buildScrubbedEnv(agentDir);
+    const scrubbedEnv = buildScrubbedEnv(agentDir, {
+      stripProxy: sandbox === 'seatbelt' || mode === 'review' || mode === 'bench' || mode === 'ping',
+    });
     const python3Path = resolveExecutableOnPath(
       'python3',
       scrubbedEnv.PATH || process.env.PATH || ''
@@ -822,7 +904,7 @@ export async function runPiTask({
     });
 
     if (child.pid) {
-      writeFileSync(join(runDir, 'pid'), `${child.pid}\n`, { mode: 0o600 });
+      writeFileSync(join(runDir, 'child-pid'), `${child.pid}\n`, { mode: 0o600 });
     }
 
     const handleSignal = (sig) => {
@@ -899,7 +981,9 @@ export async function runPiTask({
       }
     };
 
-    const recordSubagentDetails = (details) => {
+    const seenSubagentToolCallIds = new Set();
+
+    const recordSubagentDetails = (details, toolCallId) => {
       if (!details || typeof details !== 'object') return;
       const hasStats =
         typeof details.input === 'number' ||
@@ -910,6 +994,10 @@ export async function runPiTask({
         (details.cost && typeof details.cost === 'object') ||
         typeof details.turnCount === 'number';
       if (!hasStats) return;
+      if (toolCallId) {
+        if (seenSubagentToolCallIds.has(toolCallId)) return;
+        seenSubagentToolCallIds.add(toolCallId);
+      }
 
       freshInputTokens += Number(details.input || 0);
       cacheReadTokens += Number(details.cacheRead || 0);
@@ -947,13 +1035,13 @@ export async function runPiTask({
         event.message?.role === 'custom' &&
         event.message?.customType === 'subagent-result'
       ) {
-        recordSubagentDetails(event.message.details);
+        recordSubagentDetails(event.message.details, event.message.toolCallId);
       } else if (
         event.type === 'tool_execution_end' &&
         event.toolName === 'Agent' &&
         !event.isError
       ) {
-        recordSubagentDetails(event.result?.details);
+        recordSubagentDetails(event.result?.details, event.toolCallId || event.id);
       } else if (
         event.type === 'turn_end' &&
         !seenAssistantMessageEnd &&
@@ -1090,7 +1178,7 @@ export async function runBenchMatrix({
   concurrency = 3,
   prompt,
   allowContextFiles = false,
-  timeoutSec = 600,
+  timeoutSec = 0,
   tmpRoot = DEFAULT_TMP_ROOT,
 } = {}) {
   if (!Array.isArray(modelIds) || modelIds.length === 0) {

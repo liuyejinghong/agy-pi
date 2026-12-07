@@ -5,7 +5,7 @@
 
   const i18n = () =>
     window.AgyPiI18n || {
-      PRESET_ROLES: ['方案审查', '代码审查', '长文本审查', '连通测试', 'Benchmark 评测'],
+      PRESET_ROLES: ['方案审查', '代码审查', '长文本审查', '外部 Worker', '连通测试', 'Benchmark 评测'],
       getLang: () => 'zh',
       setLang: (l) => l,
       t: (k) => k,
@@ -28,7 +28,7 @@
     if (nums.length < 3) return;
     const scale = c.startsWith('color(') ? 1 : 255;
     const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.7152 * 0 + 0.0722 * b;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     const theme = lum < 0.5 ? 'dark' : 'light';
     if (document.documentElement.dataset.theme !== theme) {
       document.documentElement.dataset.theme = theme;
@@ -53,7 +53,8 @@
       const m = n / 1_000_000;
       return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
     }
-    return `${Math.round(n / 1000)}K`;
+    if (n >= 1000) return `${Math.round(n / 1000)}K`;
+    return String(n);
   }
 
   function isFreeCost(cost) {
@@ -79,19 +80,49 @@
     return `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`;
   }
 
-  // ---------- UI State (zero background polling) ----------
+  function formatPct(rate) {
+    if (rate === null || rate === undefined || !Number.isFinite(Number(rate))) return '—';
+    return `${Math.round(Number(rate) * 100)}%`;
+  }
+
+  function formatDuration(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n < 1000) return `${Math.round(n)}ms`;
+    const sec = n / 1000;
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const min = Math.floor(sec / 60);
+    const rem = Math.round(sec % 60);
+    return `${min}m${rem}s`;
+  }
+
+  // ---------- UI State ----------
   const ui = {
+    activeTab: 'workers', // 'workers' | 'models' | 'usage'
     data: null,
+    workers: [],
+    workerSummary: { total: 0, running: 0, idle: 0, failed: 0, closed: 0 },
+    workersEtag: null,
+    showClosed: false,
+    selectedJobId: null,
+    selectedJobDetail: null,
+    detailTab: 'events', // 'events' | 'diff' | 'info'
+    usage: null,
+    usageDays: 7,
     loading: true,
     refreshing: false,
     mutating: false,
     testing: false,
     lastFetchAt: 0,
     lastSyncLabel: '',
-    statusTone: 'neutral', // 'neutral' | 'ok' | 'err'
+    statusTone: 'neutral',
     statusText: '',
     otherModelsOpen: false,
     editingRolesModelId: null,
+    pollTimer: null,
+    workersInFlight: false,
+    workersReqSeq: 0,
+    workersPollErrors: 0,
   };
 
   function getModels() {
@@ -106,6 +137,29 @@
     ui.statusText = text;
     ui.statusTone = tone;
     ui.lastSyncLabel = formatClock();
+  }
+
+  // ---------- Zero-Idle Polling (non-overlapping, active-tab + running-workers only) ----------
+  function clearPollTimer() {
+    if (ui.pollTimer) {
+      clearTimeout(ui.pollTimer);
+      ui.pollTimer = null;
+    }
+  }
+
+  function scheduleNextPoll() {
+    clearPollTimer();
+    const hasRunning = ui.workers.some((w) => w.effectiveStatus === 'running');
+    const visible = document.visibilityState === 'visible';
+    const onWorkersTab = ui.activeTab === 'workers';
+    if (!hasRunning || !visible || !onWorkersTab) {
+      return;
+    }
+    const backoffMs = Math.min(16000, 2000 * Math.pow(2, Math.min(3, ui.workersPollErrors)));
+    ui.pollTimer = setTimeout(() => {
+      ui.pollTimer = null;
+      loadWorkers({ silent: true, checkEtag: true });
+    }, backoffMs);
   }
 
   // ---------- API Calls ----------
@@ -140,6 +194,84 @@
     }
   }
 
+  async function loadWorkers({ silent = false, checkEtag = false } = {}) {
+    if (silent && ui.workersInFlight) return;
+    const reqSeq = ++ui.workersReqSeq;
+    ui.workersInFlight = true;
+    try {
+      const url = ui.showClosed ? '/api/workers?all=1' : '/api/workers';
+      const resp = await apiFetch(url, { method: 'GET' });
+      const payload = await resp.json();
+      if (reqSeq !== ui.workersReqSeq) return;
+      if (!resp.ok || payload?.ok === false) {
+        throw new Error(payload?.error || `HTTP ${resp.status}`);
+      }
+      ui.workersPollErrors = 0;
+      const changed = !checkEtag || payload.etag !== ui.workersEtag;
+      ui.workers = Array.isArray(payload.jobs) ? payload.jobs : [];
+      ui.workerSummary = payload.summary || ui.workerSummary;
+      ui.workersEtag = payload.etag || null;
+
+      if (ui.selectedJobId && changed) {
+        await loadWorkerDetail(ui.selectedJobId, { silent: true });
+      }
+      if (changed || !silent) {
+        render();
+      }
+    } catch (err) {
+      if (reqSeq !== ui.workersReqSeq) return;
+      ui.workersPollErrors += 1;
+      if (!silent) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatus(t('statusError', { error: msg }), 'err');
+        render();
+      }
+    } finally {
+      if (reqSeq === ui.workersReqSeq) {
+        ui.workersInFlight = false;
+        scheduleNextPoll();
+      }
+    }
+  }
+
+  async function loadWorkerDetail(jobId, { silent = false } = {}) {
+    try {
+      const resp = await apiFetch(`/api/workers/detail?jobId=${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+      });
+      const payload = await resp.json();
+      if (!resp.ok || payload?.ok === false) {
+        throw new Error(payload?.error || `HTTP ${resp.status}`);
+      }
+      ui.selectedJobDetail = payload;
+      if (!silent) render();
+    } catch (err) {
+      if (!silent) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatus(t('statusError', { error: msg }), 'err');
+        render();
+      }
+    }
+  }
+
+  async function loadUsage({ silent = false } = {}) {
+    try {
+      const resp = await apiFetch(`/api/usage?days=${ui.usageDays}`, { method: 'GET' });
+      const payload = await resp.json();
+      if (!resp.ok || payload?.ok === false) {
+        throw new Error(payload?.error || `HTTP ${resp.status}`);
+      }
+      ui.usage = payload;
+      render();
+    } catch (err) {
+      if (!silent) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatus(t('statusError', { error: msg }), 'err');
+        render();
+      }
+    }
+  }
+
   async function mutateProfile(payload, onSuccessMessage) {
     if (ui.mutating) return;
     ui.mutating = true;
@@ -157,6 +289,31 @@
       ui.data = next;
       ui.lastFetchAt = Date.now();
       setStatus(onSuccessMessage, 'neutral');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus(t('statusError', { error: msg }), 'err');
+    } finally {
+      ui.mutating = false;
+      render();
+    }
+  }
+
+  async function runWorkerAction(endpoint, jobId, onSuccess) {
+    if (ui.mutating) return;
+    ui.mutating = true;
+    render();
+    try {
+      const resp = await apiFetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId }),
+      });
+      const res = await resp.json();
+      if (!resp.ok || res?.ok === false) {
+        throw new Error(res?.error || `HTTP ${resp.status}`);
+      }
+      setStatus(onSuccess(res), 'ok');
+      await loadWorkers({ silent: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setStatus(t('statusError', { error: msg }), 'err');
@@ -261,6 +418,36 @@
     `;
   }
 
+  function renderTabs() {
+    const runCount = ui.workerSummary?.running || 0;
+    const tabs = [
+      { id: 'workers', label: t('tabWorkers'), badge: runCount > 0 ? String(runCount) : '' },
+      { id: 'models', label: t('tabModels'), badge: '' },
+      { id: 'usage', label: t('tabUsage'), badge: '' },
+    ];
+    return `
+      <nav class="tab-bar" role="tablist">
+        ${tabs
+          .map(
+            (tab) => `
+          <button
+            type="button"
+            role="tab"
+            aria-selected="${ui.activeTab === tab.id ? 'true' : 'false'}"
+            class="tab-btn ${ui.activeTab === tab.id ? 'is-active' : ''}"
+            data-action="switch-tab"
+            data-tab="${esc(tab.id)}"
+          >
+            <span>${esc(tab.label)}</span>
+            ${tab.badge ? `<span class="tab-badge tabular-nums">${esc(tab.badge)}</span>` : ''}
+          </button>
+        `
+          )
+          .join('')}
+      </nav>
+    `;
+  }
+
   function renderStatusBanner() {
     if (!ui.statusText) return '';
     const toneClass = ui.statusTone === 'ok' ? 'is-ok' : ui.statusTone === 'err' ? 'is-err' : '';
@@ -275,6 +462,185 @@
     `;
   }
 
+  // ---------- Tab 1: Workers ----------
+  function statusDotClass(status) {
+    if (status === 'running') return 'dot-pulse';
+    if (status === 'idle' || status === 'completed') return 'dot-ok';
+    if (status === 'failed' || status === 'orphaned') return 'dot-err';
+    return 'dot-warn';
+  }
+
+  function renderWorkerDetailDrawer(job) {
+    if (ui.selectedJobId !== job.jobId) return '';
+    const detail = ui.selectedJobDetail;
+    if (!detail || detail.jobId !== job.jobId) {
+      return `<div class="worker-drawer"><div class="drawer-empty">${esc(t('loading'))}</div></div>`;
+    }
+
+    let bodyHtml = '';
+    if (ui.detailTab === 'events') {
+      const events = Array.isArray(detail.recentEvents) ? detail.recentEvents : [];
+      if (events.length === 0) {
+        bodyHtml = `<div class="drawer-empty">${esc(t('noEvents'))}</div>`;
+      } else {
+        bodyHtml = `<ul class="event-list">
+          ${events
+            .slice(-20)
+            .reverse()
+            .map((ev) => {
+              const label = ev.tool
+                ? `${ev.type}: ${ev.tool}${ev.isError ? ' (err)' : ''}`
+                : ev.type;
+              const summary = ev.summary || ev.promptPreview || ev.error || '';
+              return `<li class="event-row">
+                <span class="event-time mono tabular-nums">${esc(formatClock(ev.ts))}</span>
+                <span class="event-type mono">${esc(label)}</span>
+                ${summary ? `<span class="event-summary truncate" title="${esc(summary)}">${esc(summary)}</span>` : ''}
+              </li>`;
+            })
+            .join('')}
+        </ul>`;
+      }
+    } else if (ui.detailTab === 'diff') {
+      const files = Array.isArray(detail.diff?.files) ? detail.diff.files : [];
+      if (files.length === 0) {
+        bodyHtml = `<div class="drawer-empty">${esc(t('noDiff'))}</div>`;
+      } else {
+        bodyHtml = `
+          <ul class="diff-file-list">
+            ${files
+              .map(
+                (f) => `<li class="diff-file-row mono">
+                <span class="diff-status">${esc(f.status || 'M')}</span>
+                <span class="diff-path truncate" title="${esc(f.path)}">${esc(f.path)}</span>
+                <span class="diff-stat tabular-nums">+${esc(f.added || 0)} -${esc(f.deleted || 0)}</span>
+              </li>`
+              )
+              .join('')}
+          </ul>
+          ${
+            detail.diff?.patch
+              ? `<pre class="diff-patch mono">${esc(detail.diff.patch.slice(0, 6000))}</pre>`
+              : ''
+          }
+        `;
+      }
+    } else {
+      const meta = detail.meta || {};
+      const st = detail.state || {};
+      bodyHtml = `
+        <dl class="info-grid mono">
+          <dt>jobId</dt><dd>${esc(detail.jobId)}</dd>
+          <dt>cwd</dt><dd class="truncate" title="${esc(meta.cwd || st.cwd || '')}">${esc(meta.cwd || st.cwd || '—')}</dd>
+          <dt>preset</dt><dd>${esc(meta.preset || st.preset || 'worker')}</dd>
+          <dt>session</dt><dd>${detail.sessionExists ? `${Math.round(detail.sessionBytes / 1024)} KB` : 'expired'}</dd>
+          ${meta.allowWrite?.length ? `<dt>whitelist</dt><dd>${esc(meta.allowWrite.join(', '))}</dd>` : ''}
+          ${meta.verifyCmd ? `<dt>verify</dt><dd>${esc(meta.verifyCmd)}</dd>` : ''}
+          ${st.lastError ? `<dt>error</dt><dd class="text-err">${esc(st.lastError)}</dd>` : ''}
+        </dl>
+      `;
+    }
+
+    return `
+      <div class="worker-drawer">
+        <div class="drawer-tabs">
+          <button type="button" class="drawer-tab ${ui.detailTab === 'events' ? 'is-active' : ''}" data-action="detail-tab" data-dtab="events">${esc(t('detailEvents'))}</button>
+          <button type="button" class="drawer-tab ${ui.detailTab === 'diff' ? 'is-active' : ''}" data-action="detail-tab" data-dtab="diff">${esc(t('detailDiff'))}</button>
+          <button type="button" class="drawer-tab ${ui.detailTab === 'info' ? 'is-active' : ''}" data-action="detail-tab" data-dtab="info">${esc(t('detailInfo'))}</button>
+        </div>
+        <div class="drawer-body">${bodyHtml}</div>
+      </div>
+    `;
+  }
+
+  function renderWorkersTab() {
+    const s = ui.workerSummary || {};
+    const bar = `
+      <div class="worker-toolbar">
+        <div class="worker-counts tabular-nums">
+          <span class="count-chip"><span class="dot dot-pulse"></span>${esc(t('runningLabel'))} ${esc(s.running || 0)}</span>
+          <span class="count-chip"><span class="dot dot-ok"></span>${esc(t('idleLabel'))} ${esc(s.idle || 0)}</span>
+          ${s.failed ? `<span class="count-chip"><span class="dot dot-err"></span>${esc(t('failedLabel'))} ${esc(s.failed)}</span>` : ''}
+        </div>
+        <label class="checkbox-inline">
+          <input type="checkbox" data-action="toggle-show-closed" ${ui.showClosed ? 'checked' : ''} />
+          <span>${esc(t('showClosed'))}</span>
+        </label>
+      </div>
+    `;
+
+    if (ui.workers.length === 0) {
+      return `${bar}<div class="empty-card">${esc(t('emptyWorkers'))}</div>`;
+    }
+
+    const cards = ui.workers
+      .map((job) => {
+        const tel = job.telemetry || {};
+        const isSelected = ui.selectedJobId === job.jobId;
+        const statusKey = `status_${job.effectiveStatus}`;
+        const statusLabel = t(statusKey);
+        const speedStr =
+          tel.tokPerSec != null
+            ? `${tel.tokPerSec} t/s`
+            : tel.ttftMs != null
+              ? `TTFT ${formatDuration(tel.ttftMs)}`
+              : '—';
+
+        return `
+          <article class="worker-card ${isSelected ? 'is-selected' : ''} is-${esc(job.effectiveStatus)}">
+            <div class="worker-top" data-action="select-worker" data-id="${esc(job.jobId)}">
+              <div class="worker-ident">
+                <span class="dot ${statusDotClass(job.effectiveStatus)}" aria-hidden="true"></span>
+                <span class="worker-title truncate" title="${esc(job.title)}">${esc(job.title)}</span>
+                <span class="pill">${esc(statusLabel)}</span>
+                <span class="pill mono">${esc(job.preset || 'worker')}</span>
+              </div>
+              <div class="worker-actions">
+                ${
+                  job.effectiveStatus === 'running'
+                    ? `<button type="button" class="btn-ghost tone-err" data-action="stop-worker" data-id="${esc(job.jobId)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('stopBtn'))}</button>`
+                    : ''
+                }
+                ${
+                  job.effectiveStatus !== 'closed' && job.effectiveStatus !== 'running'
+                    ? `<button type="button" class="btn-ghost" data-action="close-worker" data-id="${esc(job.jobId)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('closeBtn'))}</button>`
+                    : ''
+                }
+              </div>
+            </div>
+            <div class="worker-sub mono truncate">
+              <span>${esc(job.jobId)}</span>
+              <span>·</span>
+              <span>${esc(job.model || '—')}</span>
+              ${job.diffSummary?.filesChanged ? `<span>· ${esc(job.diffSummary.filesChanged)} files (+${esc(job.diffSummary.insertions)}/-${esc(job.diffSummary.deletions)})</span>` : ''}
+            </div>
+            <div class="worker-metrics tabular-nums">
+              <span class="metric-pill" title="${esc(t('metricTurns'))}">T:${esc(tel.turns || 0)}${tel.maxTurns ? `/${esc(tel.maxTurns)}` : ''}</span>
+              <span class="metric-pill" title="${esc(t('metricCtx'))}">Ctx:${esc(formatContextK(tel.peakContextTokens))}</span>
+              <span class="metric-pill" title="${esc(t('metricCache'))}">Cache:${esc(formatPct(tel.cacheHitRate))}</span>
+              <span class="metric-pill" title="${esc(t('metricSpeed'))}">${esc(speedStr)}</span>
+              <span class="metric-pill" title="${esc(t('metricCost'))}">${esc(formatUsd(tel.costUsd))}</span>
+              ${
+                job.verification
+                  ? `<span class="pill ${job.verification.ok ? 'tone-ok' : 'tone-err'}">${esc(job.verification.ok ? t('verifyPass') : t('verifyFail'))}</span>`
+                  : ''
+              }
+            </div>
+            ${
+              job.alert
+                ? `<div class="worker-alert is-${esc(job.alert.level || 'warn')}">${esc(job.alert.message || job.alert.code)}</div>`
+                : ''
+            }
+            ${renderWorkerDetailDrawer(job)}
+          </article>
+        `;
+      })
+      .join('');
+
+    return `${bar}<div class="cards-list">${cards}</div>`;
+  }
+
+  // ---------- Tab 2: Models & Runtimes ----------
   function renderToggle(model) {
     return `
       <button
@@ -372,10 +738,12 @@
 
     const online = Boolean(ui.data?.gateway?.online);
     const defaultId = ui.data?.defaultReviewer || null;
+    const workerId = ui.data?.defaultWorker || null;
 
     return enabledModels
       .map((m) => {
         const isDefault = m.id === defaultId || Boolean(m.isDefault);
+        const isWorker = m.id === workerId || Boolean(m.isDefaultWorker);
         const dotClass = online ? 'dot-ok' : 'dot-err';
         const ctxVal = formatContextK(m.contextWindow);
         const costStr = formatCost(m.cost);
@@ -400,12 +768,13 @@
           .join('');
 
         return `
-          <article class="model-card ${isDefault ? 'is-default' : ''}">
+          <article class="model-card ${isDefault || isWorker ? 'is-default' : ''}">
             <div class="card-top">
               <div class="card-ident">
                 <span class="dot ${dotClass}" aria-hidden="true"></span>
                 <span class="model-name">${esc(m.name || m.id)}</span>
                 ${isDefault ? `<span class="pill pill-badge tone-primary">${esc(t('defaultBadge'))}</span>` : ''}
+                ${isWorker ? `<span class="pill pill-badge tone-ok">${esc(t('workerBadge'))}</span>` : ''}
                 <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
               </div>
               <div class="card-right tabular-nums">
@@ -414,6 +783,11 @@
                 ${
                   !isDefault
                     ? `<button type="button" class="btn-ghost" data-action="set-default" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setDefault'))}</button>`
+                    : ''
+                }
+                ${
+                  !isWorker
+                    ? `<button type="button" class="btn-ghost" data-action="set-worker" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setWorker'))}</button>`
                     : ''
                 }
                 ${renderToggle(m)}
@@ -476,13 +850,40 @@
     `;
   }
 
-  function render() {
-    const root = document.getElementById('app');
-    if (!root) return;
-    const models = getModels();
-    const defaultId = ui.data?.defaultReviewer || null;
+  function renderRuntimePresets() {
+    const presets = Array.isArray(ui.data?.presets) ? ui.data.presets : [];
+    if (presets.length === 0) return '';
+    const cliTools = presets[0]?.optionalCliTools || [];
+    return `
+      <section class="presets-section">
+        <div class="section-heading">
+          <span>${esc(t('runtimesTitle'))}</span>
+          ${cliTools.length ? `<span class="mono muted-note">${esc(t('cliToolsLabel'))}: ${esc(cliTools.join(', '))}</span>` : ''}
+        </div>
+        <div class="presets-grid">
+          ${presets
+            .map(
+              (p) => `
+            <div class="preset-card">
+              <div class="preset-top">
+                <span class="preset-name">${esc(p.label)}</span>
+                <span class="pill mono">${esc(p.id)}</span>
+                <span class="pill">${p.allowWrite ? 'rw' : 'ro'}</span>
+                ${p.allowWeb ? '<span class="pill tone-primary">web-bridge</span>' : ''}
+              </div>
+              <div class="preset-desc">${esc(p.description)}</div>
+              <div class="preset-tools mono">${esc((p.tools || []).join(', '))}</div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+      </section>
+    `;
+  }
 
-    // Always pin the default reviewer at index 0 while preserving stable order for others
+  function renderModelsTab(models) {
+    const defaultId = ui.data?.defaultReviewer || null;
     const enabledModels = models
       .filter((m) => m.enabled)
       .sort((a, b) => {
@@ -492,13 +893,100 @@
       });
     const disabledModels = models.filter((m) => !m.enabled);
 
-    root.innerHTML = `
-      ${renderHeader(models)}
-      ${renderStatusBanner()}
+    return `
       <main class="cards-list" aria-label="External Pi models">
         ${renderEnabledCards(enabledModels)}
       </main>
       ${renderOtherModels(disabledModels, enabledModels.length)}
+      ${renderRuntimePresets()}
+    `;
+  }
+
+  // ---------- Tab 3: Usage ----------
+  function renderUsageTab() {
+    const u = ui.usage;
+    const switcher = `
+      <div class="worker-toolbar">
+        <span class="section-label">${esc(t('usageByModel'))}</span>
+        <div class="effort-group">
+          <button type="button" class="effort-btn ${ui.usageDays === 7 ? 'active' : ''}" data-action="usage-days" data-days="7">${esc(t('days7'))}</button>
+          <button type="button" class="effort-btn ${ui.usageDays === 30 ? 'active' : ''}" data-action="usage-days" data-days="30">${esc(t('days30'))}</button>
+        </div>
+      </div>
+    `;
+
+    if (!u) {
+      return `${switcher}<div class="empty-card">${esc(t('loading'))}</div>`;
+    }
+
+    const totals = u.totals || {};
+    const kpis = `
+      <div class="kpi-grid tabular-nums">
+        <div class="kpi-card"><div class="kpi-label">${esc(t('usageRuns'))}</div><div class="kpi-val">${esc(totals.runs || 0)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${esc(t('usageCost'))}</div><div class="kpi-val">${esc(formatUsd(totals.costUsd))}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${esc(t('usageCache'))}</div><div class="kpi-val">${esc(formatPct(totals.cacheHitRate))}</div></div>
+        <div class="kpi-card"><div class="kpi-label">${esc(t('usageOutput'))}</div><div class="kpi-val">${esc(formatContextK(totals.outputTokens))}</div></div>
+      </div>
+    `;
+
+    const rows = Array.isArray(u.byModel) ? u.byModel : [];
+    if (rows.length === 0) {
+      return `${switcher}${kpis}<div class="empty-card">${esc(t('usageEmpty'))}</div>`;
+    }
+
+    return `
+      ${switcher}
+      ${kpis}
+      <div class="usage-table-card">
+        <table class="usage-table tabular-nums">
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Runs</th>
+              <th>Cache</th>
+              <th>Out</th>
+              <th>Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map(
+                (r) => `
+              <tr>
+                <td class="mono truncate" title="${esc(r.model)}">${esc(r.model)}</td>
+                <td>${esc(r.runs)}</td>
+                <td>${esc(formatPct(r.cacheHitRate))}</td>
+                <td>${esc(formatContextK(r.outputTokens))}</td>
+                <td>${esc(formatUsd(r.costUsd))}</td>
+              </tr>
+            `
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function render() {
+    const root = document.getElementById('app');
+    if (!root) return;
+    const models = getModels();
+
+    let tabContent = '';
+    if (ui.activeTab === 'workers') {
+      tabContent = renderWorkersTab();
+    } else if (ui.activeTab === 'usage') {
+      tabContent = renderUsageTab();
+    } else {
+      tabContent = renderModelsTab(models);
+    }
+
+    root.innerHTML = `
+      ${renderHeader(models)}
+      ${renderTabs()}
+      ${renderStatusBanner()}
+      ${tabContent}
     `;
 
     const detailsEl = document.getElementById('other-models-details');
@@ -516,6 +1004,17 @@
     const action = btn.getAttribute('data-action');
     const id = btn.getAttribute('data-id');
 
+    if (action === 'switch-tab') {
+      const nextTab = btn.getAttribute('data-tab');
+      if (!nextTab || nextTab === ui.activeTab) return;
+      ui.activeTab = nextTab;
+      clearPollTimer();
+      render();
+      if (nextTab === 'workers') loadWorkers({ silent: true });
+      if (nextTab === 'usage') loadUsage({ silent: true });
+      return;
+    }
+
     if (action === 'toggle-lang') {
       const nextLang = i18n().getLang() === 'zh' ? 'en' : 'zh';
       i18n().setLang(nextLang);
@@ -532,6 +1031,8 @@
 
     if (action === 'refresh') {
       loadState({ force: true, silent: false });
+      loadWorkers({ silent: true });
+      if (ui.activeTab === 'usage') loadUsage({ silent: true });
       return;
     }
 
@@ -540,8 +1041,58 @@
       return;
     }
 
+    if (action === 'select-worker' && id) {
+      if (e.target.closest('button')) return;
+      if (ui.selectedJobId === id) {
+        ui.selectedJobId = null;
+        ui.selectedJobDetail = null;
+        render();
+      } else {
+        ui.selectedJobId = id;
+        ui.selectedJobDetail = null;
+        render();
+        loadWorkerDetail(id);
+      }
+      return;
+    }
+
+    if (action === 'detail-tab') {
+      const dtab = btn.getAttribute('data-dtab');
+      if (dtab) {
+        ui.detailTab = dtab;
+        render();
+      }
+      return;
+    }
+
+    if (action === 'stop-worker' && id) {
+      e.stopPropagation();
+      runWorkerAction('/api/workers/stop', id, () => t('statusWorkerStopped', { id }));
+      return;
+    }
+
+    if (action === 'close-worker' && id) {
+      e.stopPropagation();
+      runWorkerAction('/api/workers/close', id, (res) =>
+        t('statusWorkerClosed', { id, kb: Math.round((res.reclaimedBytes || 0) / 1024) })
+      );
+      return;
+    }
+
+    if (action === 'usage-days') {
+      const days = Number(btn.getAttribute('data-days')) || 7;
+      ui.usageDays = days;
+      loadUsage();
+      return;
+    }
+
     if (action === 'set-default' && id) {
       mutateProfile({ action: 'setDefault', modelId: id }, t('statusSavedDefault', { id }));
+      return;
+    }
+
+    if (action === 'set-worker' && id) {
+      mutateProfile({ action: 'setDefaultWorker', modelId: id }, t('statusSavedWorker', { id }));
       return;
     }
 
@@ -602,6 +1153,13 @@
     }
   });
 
+  document.addEventListener('change', (e) => {
+    const el = e.target.closest('[data-action="toggle-show-closed"]');
+    if (!el) return;
+    ui.showClosed = Boolean(el.checked);
+    loadWorkers();
+  });
+
   document.addEventListener('submit', (e) => {
     const form = e.target.closest('[data-role-form]');
     if (!form) return;
@@ -620,14 +1178,20 @@
     );
   });
 
-  // ---------- Focus & visibility auto-sync (zero background polling) ----------
+  // ---------- Focus & visibility auto-sync ----------
   window.addEventListener('focus', () => {
     loadState({ force: false, silent: true });
+    loadWorkers({ silent: true, checkEtag: true });
   });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       loadState({ force: false, silent: true });
+      if (ui.activeTab === 'workers') {
+        loadWorkers({ silent: true, checkEtag: true });
+      }
+    } else {
+      clearPollTimer();
     }
   });
 
@@ -635,4 +1199,5 @@
   document.documentElement.lang = i18n().getLang() === 'en' ? 'en' : 'zh-CN';
   render();
   loadState({ force: false, silent: false });
+  loadWorkers({ silent: true });
 })();

@@ -1,8 +1,10 @@
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   statSync,
@@ -171,7 +173,7 @@ function safeReadJson(filePath) {
 function readRawProfiles(profilesPath) {
   const parsed = safeReadJson(profilesPath);
   if (!parsed || typeof parsed !== 'object') {
-    return { defaultReviewer: null, testModel: null, models: {} };
+    return { defaultReviewer: null, defaultWorker: null, testModel: null, models: {} };
   }
   const models =
     parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)
@@ -179,6 +181,7 @@ function readRawProfiles(profilesPath) {
       : {};
   return {
     defaultReviewer: typeof parsed.defaultReviewer === 'string' ? parsed.defaultReviewer : null,
+    defaultWorker: typeof parsed.defaultWorker === 'string' ? parsed.defaultWorker : null,
     testModel: typeof parsed.testModel === 'string' ? parsed.testModel : null,
     models: { ...models },
   };
@@ -248,6 +251,11 @@ export function getCatalogSnapshot({ force = false } = {}) {
       ? profiles.defaultReviewer
       : enabledModels[0]?.id || null;
 
+  const defaultWorker =
+    profiles.defaultWorker && enabledById.has(profiles.defaultWorker)
+      ? profiles.defaultWorker
+      : defaultReviewer;
+
   let testModel = null;
   if (profiles.testModel && enabledById.has(profiles.testModel)) {
     testModel = profiles.testModel;
@@ -264,6 +272,7 @@ export function getCatalogSnapshot({ force = false } = {}) {
 
   for (const m of models) {
     m.isDefault = m.id === defaultReviewer;
+    m.isDefaultWorker = m.id === defaultWorker;
     m.isTestModel = m.id === testModel;
   }
 
@@ -281,6 +290,7 @@ export function getCatalogSnapshot({ force = false } = {}) {
     gatewayHost,
     gatewayPort,
     defaultReviewer,
+    defaultWorker,
     testModel,
     models,
     updatedAt: new Date().toISOString(),
@@ -347,6 +357,7 @@ export async function getFullState({ force = false } = {}) {
       ...(gatewayProbe.error ? { error: gatewayProbe.error } : {}),
     },
     defaultReviewer: snapshot.defaultReviewer,
+    defaultWorker: snapshot.defaultWorker,
     testModel: snapshot.testModel,
     models: snapshot.models,
     updatedAt: snapshot.updatedAt,
@@ -373,6 +384,46 @@ function writeProfilesAtomic(profilesPath, data) {
   }
 }
 
+function withProfilesLock(profilesPath, fn) {
+  const dir = dirname(profilesPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockPath = `${profilesPath}.lock`;
+  let acquired = false;
+  for (let i = 0; i < 20; i += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      closeSync(fd);
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 5000) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      const arr = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(arr, 0, 0, 25);
+    }
+  }
+  if (!acquired) {
+    throw new Error('Could not acquire profiles.json lock.');
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function applyProfileAction(payload) {
   if (!payload || typeof payload !== 'object') {
     throw new Error('Profile action payload must be an object.');
@@ -386,14 +437,16 @@ export function applyProfileAction(payload) {
     throw new Error('Missing modelId.');
   }
 
-  const snapshot = getCatalogSnapshot({ force: true });
-  const modelById = new Map(snapshot.models.map((m) => [m.id, m]));
-  const catalogModel = modelById.get(modelId);
-
   const profilesPath = resolveProfilesPath();
-  const raw = readRawProfiles(profilesPath);
+  return withProfilesLock(profilesPath, () => {
+    const snapshot = getCatalogSnapshot({ force: true });
+    const modelById = new Map(snapshot.models.map((m) => [m.id, m]));
+    const catalogModel = modelById.get(modelId);
+
+    const raw = readRawProfiles(profilesPath);
   const next = {
     defaultReviewer: raw.defaultReviewer,
+    ...(raw.defaultWorker ? { defaultWorker: raw.defaultWorker } : {}),
     ...(raw.testModel ? { testModel: raw.testModel } : {}),
     models: {},
   };
@@ -422,6 +475,16 @@ export function applyProfileAction(payload) {
       const entry = ensureEntry();
       entry.enabled = true;
       next.defaultReviewer = modelId;
+      break;
+    }
+
+    case 'setDefaultWorker': {
+      if (!catalogModel) {
+        throw new Error(`Unknown model: ${modelId}`);
+      }
+      const entry = ensureEntry();
+      entry.enabled = true;
+      next.defaultWorker = modelId;
       break;
     }
 
@@ -460,6 +523,15 @@ export function applyProfileAction(payload) {
       } else if (enabled && !next.defaultReviewer) {
         next.defaultReviewer = modelId;
       }
+
+      if (!enabled && next.defaultWorker === modelId) {
+        const nextEnabled = snapshot.models.find(
+          (m) => m.id !== modelId && Boolean(next.models[m.id]?.enabled)
+        );
+        next.defaultWorker = nextEnabled ? nextEnabled.id : null;
+      } else if (enabled && !next.defaultWorker) {
+        next.defaultWorker = modelId;
+      }
       break;
     }
 
@@ -482,4 +554,5 @@ export function applyProfileAction(payload) {
   writeProfilesAtomic(profilesPath, next);
   snapshotCache = null;
   return getCatalogSnapshot({ force: true });
+  });
 }

@@ -10,5 +10,6 @@ When performing any of the following tasks, load the `pi-review` skill and invok
 Constraints:
 
 - Daily reviews run **read-only** via the user's configured `defaultReviewer` in `~/.config/agy-pi/profiles.json`.
-- Do **not** delegate routine coding edits to external Pi models unless the user explicitly asks.
-- Never hardcode personal model IDs, channel names, or home paths in prompts or committed files; let `agy-pi` resolve `defaultReviewer` dynamically.
+- Do **not** delegate routine coding edits to external Pi models unless the user explicitly asks; when the user asks to delegate to a resumable external Worker, load the `pi-worker` skill.
+- Never hardcode personal model IDs, channel names, or home paths in prompts or committed files; let `agy-pi` resolve `defaultReviewer` / `defaultWorker` dynamically.
+- Never pass short `--timeout-sec` caps (e.g. `300`) to `agy-pi review`, `exec`, `bench`, or `worker`; let them run with the default no-timeout (`0`) so deep multi-turn tasks finish naturally.

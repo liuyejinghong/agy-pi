@@ -6,17 +6,33 @@ import {
   getCatalogSnapshot,
   getFullState,
 } from '../core/catalog.mjs';
+import {
+  closeJob,
+  gcJobs,
+  listJobs,
+  readJobDetail,
+  stopJob,
+} from '../core/jobs.mjs';
 import { runBenchMatrix, runPiTask } from '../core/runner.mjs';
+import { runWorkerTask } from '../core/worker.mjs';
 
-const USAGE = `agy-pi - Clean-room Magpie Pi reviewer and benchmark runner
+const USAGE = `agy-pi - Clean-room Magpie Pi reviewer, benchmark runner, and resumable Worker runtime
 
 Usage:
   agy-pi status [--json]
   agy-pi ping [--model <id>] [--thinking <lv>] [--timeout-sec <n>] [--json]
-  agy-pi review [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n>] [--json] [prompt]
-  agy-pi exec --cwd <dir> [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
-  agy-pi bench --task-dir <dir> [--bench-kind review|edit] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n>] [--json] [prompt]
+  agy-pi review [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n|0|none>] [--json] [prompt]
+  agy-pi exec --cwd <dir> [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n|0|none>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
+  agy-pi bench --task-dir <dir> [--bench-kind review|edit] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n|0|none>] [--json] [prompt]
+  agy-pi worker run --cwd <dir> [--preset worker|clean-room] [--model <id>] [--thinking <lv>] [--title <text>] [--allow-write <glob>...] [--verify <cmd>] [--web auto|on|off] [--mcp <name1,name2>] [--skill <name|path>...] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--allow-images] [--json] [prompt]
+  agy-pi worker resume <jobId> [--verify <cmd>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--json] [prompt]
+  agy-pi worker status [<jobId>] [--all] [--json]
+  agy-pi worker diff <jobId> [--json]
+  agy-pi worker stop <jobId> [--json]
+  agy-pi worker close <jobId> [--force] [--json]
+  agy-pi worker gc [--ttl-hours <n>] [--max-mb <n>] [--dry-run] [--json]
   agy-pi config set-default <modelId> [--json]
+  agy-pi config set-default-worker <modelId> [--json]
   agy-pi config set-thinking <modelId> <level> [--json]
   agy-pi config enable <modelId> [--json]
   agy-pi config disable <modelId> [--json]
@@ -86,6 +102,19 @@ function parsePositiveNumber(raw, flagName) {
   return num;
 }
 
+function parseTimeoutSec(raw, flagName = 'timeout-sec') {
+  if (raw === undefined) return undefined;
+  const trimmed = String(raw).trim().toLowerCase();
+  if (trimmed === '0' || trimmed === 'none' || trimmed === 'off') {
+    return 0;
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`--${flagName} must be a non-negative number or "none"/"off", got "${raw}"`);
+  }
+  return num;
+}
+
 async function readStdinIfPiped() {
   if (process.stdin.isTTY) return '';
   const chunks = [];
@@ -120,10 +149,11 @@ function formatStatusText(state) {
     ? `online (${state.gateway.host}:${state.gateway.port}, ${state.gateway.latencyMs}ms)`
     : `offline (${state.gateway.host}:${state.gateway.port}, ${state.gateway.error || 'unreachable'})`;
 
-  lines.push(`Pi:      ${piLine}`);
-  lines.push(`Gateway: ${gwLine}`);
-  lines.push(`Default: ${state.defaultReviewer || '(none)'}`);
-  lines.push(`Test:    ${state.testModel || '(none)'}`);
+  lines.push(`Pi:       ${piLine}`);
+  lines.push(`Gateway:  ${gwLine}`);
+  lines.push(`Reviewer: ${state.defaultReviewer || '(none)'}`);
+  lines.push(`Worker:   ${state.defaultWorker || '(none)'}`);
+  lines.push(`Test:     ${state.testModel || '(none)'}`);
   lines.push('');
 
   const enabled = state.models.filter((m) => m.enabled);
@@ -203,7 +233,7 @@ async function cmdReview(argv) {
     throw new Error('review requires a prompt argument, --prompt-file, or stdin.');
   }
 
-  const timeoutSec = parsePositiveNumber(opts['timeout-sec'], 'timeout-sec') ?? 300;
+  const timeoutSec = parseTimeoutSec(opts['timeout-sec'], 'timeout-sec') ?? 0;
   const result = await runPiTask({
     mode: 'review',
     modelId: opts.model,
@@ -257,7 +287,7 @@ async function cmdExec(argv) {
     throw new Error('exec requires a prompt argument, --prompt-file, or stdin.');
   }
 
-  const timeoutSec = parsePositiveNumber(opts['timeout-sec'], 'timeout-sec') ?? 300;
+  const timeoutSec = parseTimeoutSec(opts['timeout-sec'], 'timeout-sec') ?? 0;
   const allowContextFiles = Boolean(opts['context-files']) && !opts['no-context-files'];
 
   const result = await runPiTask({
@@ -328,7 +358,7 @@ async function cmdBench(argv) {
   }
 
   const concurrency = parsePositiveNumber(opts.concurrency, 'concurrency') ?? 3;
-  const timeoutSec = parsePositiveNumber(opts['timeout-sec'], 'timeout-sec') ?? 600;
+  const timeoutSec = parseTimeoutSec(opts['timeout-sec'], 'timeout-sec') ?? 0;
 
   const results = await runBenchMatrix({
     taskDir,
@@ -361,6 +391,265 @@ async function cmdBench(argv) {
   return results.every((r) => !r.ok) ? 1 : 0;
 }
 
+async function cmdWorker(argv) {
+  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  const [sub, ...rest] = argv;
+  switch (sub) {
+    case 'run': {
+      const { opts, positionals } = parseArgs(rest, {
+        valueFlags: [
+          'cwd',
+          'preset',
+          'model',
+          'thinking',
+          'title',
+          'verify',
+          'web',
+          'mcp',
+          'subagents',
+          'sandbox',
+          'base-url',
+          'max-turns',
+          'timeout-sec',
+          'prompt-file',
+        ],
+        multiValueFlags: ['allow-write', 'skill', 'deny-root', 'allow-read-file'],
+        boolFlags: ['allow-images', 'json', 'help'],
+      });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      if (!opts.cwd) {
+        throw new Error('worker run requires --cwd <dir>.');
+      }
+      const prompt = await resolvePromptText(opts, positionals);
+      if (!prompt) {
+        throw new Error('worker run requires a prompt argument, --prompt-file, or stdin.');
+      }
+      const mcpServers = opts.mcp
+        ? opts.mcp
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : null;
+      const maxTurns = parsePositiveNumber(opts['max-turns'], 'max-turns');
+      const timeoutSec = parseTimeoutSec(opts['timeout-sec'], 'timeout-sec') ?? 0;
+
+      const result = await runWorkerTask({
+        action: 'run',
+        cwd: opts.cwd,
+        preset: opts.preset || 'worker',
+        modelId: opts.model,
+        thinking: opts.thinking,
+        title: opts.title,
+        prompt,
+        allowWrite: opts['allow-write'],
+        verifyCmd: opts.verify,
+        web: opts.web || 'auto',
+        mcpServers,
+        skills: opts.skill,
+        subagents: opts.subagents || 'off',
+        sandbox: opts.sandbox || 'none',
+        denyRoots: opts['deny-root'],
+        allowReadFiles: opts['allow-read-file'],
+        baseUrl: opts['base-url'],
+        maxTurns,
+        timeoutSec,
+        allowImages: Boolean(opts['allow-images']),
+      });
+
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      } else {
+        process.stdout.write(`${result.finalText}\n`);
+        process.stderr.write(
+          `[agy-pi worker] job=${result.jobId} status=${result.status} model=${result.actualModel} turns=${result.turns} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+        );
+      }
+      return 0;
+    }
+
+    case 'resume': {
+      const { opts, positionals } = parseArgs(rest, {
+        valueFlags: ['verify', 'max-turns', 'timeout-sec', 'prompt-file'],
+        boolFlags: ['json', 'help'],
+      });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      const [jobId, ...promptPositionals] = positionals;
+      if (!jobId) {
+        throw new Error('worker resume requires explicit <jobId>.');
+      }
+      const prompt = await resolvePromptText(opts, promptPositionals);
+      if (!prompt) {
+        throw new Error('worker resume requires a prompt argument, --prompt-file, or stdin.');
+      }
+      const maxTurns = parsePositiveNumber(opts['max-turns'], 'max-turns');
+      const timeoutSec = parseTimeoutSec(opts['timeout-sec'], 'timeout-sec') ?? 0;
+
+      const result = await runWorkerTask({
+        action: 'resume',
+        jobId,
+        prompt,
+        verifyCmd: opts.verify,
+        maxTurns,
+        timeoutSec,
+      });
+
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      } else {
+        process.stdout.write(`${result.finalText}\n`);
+        process.stderr.write(
+          `[agy-pi worker] job=${result.jobId} runSeq=${result.runSeq} status=${result.status} turns=${result.turns} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+        );
+      }
+      return 0;
+    }
+
+    case 'status': {
+      const { opts, positionals } = parseArgs(rest, {
+        boolFlags: ['all', 'json', 'help'],
+      });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      const targetJobId = positionals[0];
+      if (targetJobId) {
+        const detail = readJobDetail(targetJobId);
+        if (opts.json) {
+          process.stdout.write(JSON.stringify(detail, null, 2) + '\n');
+        } else {
+          const tel = detail.state.telemetry || {};
+          process.stdout.write(
+            [
+              `Job:    ${detail.jobId} (${detail.effectiveStatus})`,
+              `Title:  ${detail.state.title || detail.jobId}`,
+              `Model:  ${detail.state.model || 'unknown'} | Preset: ${detail.state.preset || 'worker'}`,
+              `CWD:    ${detail.state.cwd || '-'}`,
+              `Turns:  ${tel.turns || 0} | Cost: $${tel.costUsd || 0} | Cache: ${tel.cacheHitRate !== null && tel.cacheHitRate !== undefined ? Math.round(tel.cacheHitRate * 100) + '%' : '-'} | Speed: ${tel.tokPerSec ? tel.tokPerSec + ' tok/s' : '-'}`,
+              detail.state.lastError ? `Error:  ${detail.state.lastError}` : null,
+            ]
+              .filter(Boolean)
+              .join('\n') + '\n'
+          );
+        }
+        return 0;
+      }
+
+      const listed = listJobs({ includeClosed: Boolean(opts.all) });
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(listed, null, 2) + '\n');
+      } else if (listed.jobs.length === 0) {
+        process.stdout.write('No worker jobs found.\n');
+      } else {
+        for (const j of listed.jobs) {
+          const tel = j.telemetry || {};
+          process.stdout.write(
+            `${j.jobId} | ${j.effectiveStatus.padEnd(9)} | ${j.model || '-'} | turns=${tel.turns || 0} | $${tel.costUsd || 0} | ${j.title}\n`
+          );
+        }
+      }
+      return 0;
+    }
+
+    case 'diff': {
+      const { opts, positionals } = parseArgs(rest, { boolFlags: ['json', 'help'] });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      const jobId = positionals[0];
+      if (!jobId) throw new Error('worker diff requires <jobId>.');
+      const detail = readJobDetail(jobId);
+      const diff = detail.diff || {
+        files: [],
+        patch: '',
+        summary: { filesChanged: 0, insertions: 0, deletions: 0 },
+      };
+      if (opts.json) {
+        process.stdout.write(JSON.stringify({ jobId, ...diff }, null, 2) + '\n');
+      } else if (!diff.patch) {
+        process.stdout.write(`No diff recorded for ${jobId}.\n`);
+      } else {
+        process.stdout.write(`${diff.patch}\n`);
+      }
+      return 0;
+    }
+
+    case 'stop': {
+      const { opts, positionals } = parseArgs(rest, { boolFlags: ['json', 'help'] });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      const jobId = positionals[0];
+      if (!jobId) throw new Error('worker stop requires <jobId>.');
+      const res = stopJob(jobId);
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      } else {
+        process.stdout.write(`Stopped ${res.jobId} (status=${res.status}, signaled=${res.signaled})\n`);
+      }
+      return 0;
+    }
+
+    case 'close': {
+      const { opts, positionals } = parseArgs(rest, { boolFlags: ['force', 'json', 'help'] });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      const jobId = positionals[0];
+      if (!jobId) throw new Error('worker close requires <jobId>.');
+      const res = closeJob(jobId, { force: Boolean(opts.force) });
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `Closed ${res.jobId} (reclaimed ${Math.round(res.reclaimedBytes / 1024)} KB)\n`
+        );
+      }
+      return 0;
+    }
+
+    case 'gc': {
+      const { opts } = parseArgs(rest, {
+        valueFlags: ['ttl-hours', 'max-mb'],
+        boolFlags: ['dry-run', 'json', 'help'],
+      });
+      if (opts.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      const ttlHours =
+        opts['ttl-hours'] !== undefined ? Number(opts['ttl-hours']) : 24;
+      const maxBytes =
+        opts['max-mb'] !== undefined ? Number(opts['max-mb']) * 1024 * 1024 : 100 * 1024 * 1024;
+      const res = gcJobs({ ttlHours, maxBytes, dryRun: Boolean(opts['dry-run']) });
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `GC removed ${res.removed.length} job(s), reclaimed ${Math.round(res.reclaimedBytes / 1024)} KB, remaining ${res.remainingJobs} job(s) (${Math.round(res.remainingBytes / 1024)} KB)\n`
+        );
+      }
+      return 0;
+    }
+
+    default:
+      throw new Error(`Unknown worker subcommand: ${sub}\n\n${USAGE}`);
+  }
+}
+
 async function cmdConfig(argv) {
   const { opts, positionals } = parseArgs(argv, { boolFlags: ['json', 'help'] });
   if (opts.help || positionals.length === 0) {
@@ -375,6 +664,10 @@ async function cmdConfig(argv) {
     case 'set-default':
       if (!modelId) throw new Error('Usage: agy-pi config set-default <modelId>');
       snapshot = applyProfileAction({ action: 'setDefault', modelId });
+      break;
+    case 'set-default-worker':
+      if (!modelId) throw new Error('Usage: agy-pi config set-default-worker <modelId>');
+      snapshot = applyProfileAction({ action: 'setDefaultWorker', modelId });
       break;
     case 'set-thinking': {
       const level = rest[0];
@@ -443,6 +736,9 @@ async function main() {
         break;
       case 'bench':
         code = await cmdBench(rest);
+        break;
+      case 'worker':
+        code = await cmdWorker(rest);
         break;
       case 'config':
         code = await cmdConfig(rest);

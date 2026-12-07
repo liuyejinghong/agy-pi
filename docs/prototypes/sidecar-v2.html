@@ -1,0 +1,1631 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agy Pi v2 — Sidecar Prototype</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --pi-bg: #f7f7f8;
+      --pi-card: #ffffff;
+      --pi-secondary: #e6e7e9;
+      --pi-muted: #eff0f1;
+      --pi-fg: #1d1f21;
+      --pi-fg-muted: #5d676f;
+      --pi-border: rgba(0, 0, 0, 0.09);
+      --pi-card-border: rgba(0, 0, 0, 0.12);
+      --pi-primary: #007acc;
+      --pi-primary-fg: #ffffff;
+      --pi-success: #3f8a42;
+      --pi-warning: #b5891b;
+      --pi-error: #cb3d3d;
+      --pi-chart-1: #2b7de9;
+      --pi-chart-2: #1ea896;
+      --pi-hover: rgba(29, 31, 33, 0.04);
+      --pi-font: "Google Sans Flex", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --pi-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --stage-bg: #eceef1;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --pi-bg: #181a1d;
+      --pi-card: #202328;
+      --pi-secondary: #2a2e35;
+      --pi-muted: #24282e;
+      --pi-fg: #e7eaee;
+      --pi-fg-muted: #98a2ae;
+      --pi-border: rgba(255, 255, 255, 0.09);
+      --pi-card-border: rgba(255, 255, 255, 0.12);
+      --pi-primary: #4da3ff;
+      --pi-primary-fg: #0b121c;
+      --pi-success: #6fb55e;
+      --pi-warning: #d8ab38;
+      --pi-error: #e06c6c;
+      --pi-chart-1: #5ca3ff;
+      --pi-chart-2: #38cdb6;
+      --pi-hover: rgba(255, 255, 255, 0.05);
+      --stage-bg: #101214;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--stage-bg);
+      color: var(--pi-fg);
+      font-family: var(--pi-font);
+      font-size: 12px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--pi-mono); }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .hidden { display: none !important; }
+    .text-right { text-align: right; }
+
+    /* Prototype preview toolbar */
+    .proto-bar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 7px 14px;
+      background: color-mix(in srgb, var(--pi-card) 92%, transparent);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--pi-card-border);
+    }
+
+    .proto-left, .proto-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .proto-badge {
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      background: color-mix(in srgb, var(--pi-warning) 18%, transparent);
+      color: var(--pi-warning);
+      border: 1px solid color-mix(in srgb, var(--pi-warning) 35%, transparent);
+    }
+
+    .proto-note {
+      font-size: 11px;
+      color: var(--pi-fg-muted);
+    }
+
+    /* Stage + Sidecar frame */
+    .stage {
+      padding: 14px;
+      display: flex;
+      justify-content: center;
+    }
+
+    .sidecar-frame {
+      width: 390px;
+      max-width: 100%;
+      min-height: 700px;
+      background: var(--pi-bg);
+      border: 1px solid var(--pi-card-border);
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.22);
+      overflow: hidden;
+      transition: width 0.18s ease;
+    }
+
+    .sidecar-frame.w-520 { width: 520px; }
+    .sidecar-frame.w-full { width: 720px; }
+
+    .shell {
+      padding: 9px 10px 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-bottom: 7px;
+      border-bottom: 1px solid var(--pi-card-border);
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .ver {
+      font-size: 11px;
+      color: var(--pi-fg-muted);
+      opacity: 0.78;
+    }
+
+    .gw-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--pi-border);
+      background: var(--pi-card);
+      color: var(--pi-fg-muted);
+      font-size: 10.5px;
+      white-space: nowrap;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      background: var(--pi-secondary);
+      border: 1px solid var(--pi-border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--pi-fg-muted);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1;
+      padding: 4px 7px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+
+    .seg-btn.active {
+      background: var(--pi-card);
+      color: var(--pi-fg);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 3px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--pi-border);
+      background: var(--pi-secondary);
+      color: var(--pi-fg);
+      font-size: 11px;
+      line-height: 15px;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) { border-color: var(--pi-primary); }
+    .btn:disabled { opacity: 0.45; cursor: default; }
+
+    .btn-ghost {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--pi-fg-muted);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 11px;
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--pi-hover);
+      color: var(--pi-fg);
+    }
+
+    .btn-danger {
+      background: color-mix(in srgb, var(--pi-error) 14%, transparent);
+      border-color: color-mix(in srgb, var(--pi-error) 38%, transparent);
+      color: var(--pi-error);
+      font-weight: 600;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--pi-error) 22%, transparent);
+    }
+
+    /* Dots */
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .dot-ok { background: var(--pi-success); }
+    .dot-warn { background: var(--pi-warning); }
+    .dot-err { background: var(--pi-error); }
+    .dot-muted { background: var(--pi-fg-muted); opacity: 0.65; }
+    .dot-pulse {
+      background: var(--pi-chart-1);
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--pi-chart-1) 60%, transparent);
+      animation: pulse 1.6s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--pi-chart-1) 55%, transparent); }
+      70% { box-shadow: 0 0 0 5px transparent; }
+      100% { box-shadow: 0 0 0 0 transparent; }
+    }
+
+    /* Summary strip */
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 5px;
+    }
+
+    .kpi-box {
+      background: var(--pi-card);
+      border: 1px solid var(--pi-card-border);
+      border-radius: 7px;
+      padding: 6px 7px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .kpi-label {
+      font-size: 10px;
+      color: var(--pi-fg-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-val {
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.15;
+    }
+
+    .disk-bar {
+      height: 3px;
+      border-radius: 99px;
+      background: var(--pi-secondary);
+      overflow: hidden;
+      margin-top: 2px;
+    }
+
+    .disk-fill {
+      height: 100%;
+      background: var(--pi-chart-2);
+      transition: width 0.2s ease;
+    }
+
+    /* Section headers */
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .sec-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--pi-fg-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .count-pill {
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--pi-secondary);
+      color: var(--pi-fg);
+      font-size: 10px;
+      line-height: 15px;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--pi-card);
+      border: 1px solid var(--pi-card-border);
+      border-radius: 8px;
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .card.is-running {
+      border-color: color-mix(in srgb, var(--pi-chart-1) 42%, var(--pi-card-border));
+    }
+
+    .card.is-blocked {
+      border-color: color-mix(in srgb, var(--pi-warning) 45%, var(--pi-card-border));
+    }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .card-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .job-title {
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badges-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      line-height: 15px;
+      border: 1px solid var(--pi-border);
+      background: var(--pi-secondary);
+      color: var(--pi-fg-muted);
+      white-space: nowrap;
+    }
+
+    .pill-primary {
+      background: color-mix(in srgb, var(--pi-primary) 15%, transparent);
+      border-color: color-mix(in srgb, var(--pi-primary) 35%, transparent);
+      color: var(--pi-primary);
+      font-weight: 600;
+    }
+
+    .pill-ok {
+      background: color-mix(in srgb, var(--pi-success) 14%, transparent);
+      border-color: color-mix(in srgb, var(--pi-success) 35%, transparent);
+      color: var(--pi-success);
+    }
+
+    .pill-warn {
+      background: color-mix(in srgb, var(--pi-warning) 16%, transparent);
+      border-color: color-mix(in srgb, var(--pi-warning) 40%, transparent);
+      color: var(--pi-warning);
+      font-weight: 600;
+    }
+
+    .pill-err {
+      background: color-mix(in srgb, var(--pi-error) 15%, transparent);
+      border-color: color-mix(in srgb, var(--pi-error) 38%, transparent);
+      color: var(--pi-error);
+      font-weight: 600;
+    }
+
+    /* Live activity row */
+    .activity-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      background: var(--pi-muted);
+      font-size: 11px;
+    }
+
+    .activity-left {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .tool-tag {
+      font-family: var(--pi-mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--pi-chart-1) 16%, transparent);
+      color: var(--pi-chart-1);
+      flex-shrink: 0;
+    }
+
+    .activity-target {
+      color: var(--pi-fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .activity-time {
+      color: var(--pi-fg-muted);
+      font-size: 10.5px;
+      flex-shrink: 0;
+    }
+
+    /* Context bar */
+    .ctx-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .progress-track {
+      height: 5px;
+      border-radius: 99px;
+      background: var(--pi-secondary);
+      overflow: hidden;
+      display: flex;
+    }
+
+    .seg-cache { background: var(--pi-chart-2); height: 100%; }
+    .seg-fresh { background: var(--pi-chart-1); height: 100%; }
+
+    .metrics-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--pi-fg-muted);
+      flex-wrap: wrap;
+    }
+
+    .metrics-line strong {
+      color: var(--pi-fg);
+      font-weight: 600;
+    }
+
+    /* Card footer */
+    .card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 5px;
+      border-top: 1px solid var(--pi-border);
+    }
+
+    .diff-stat {
+      font-family: var(--pi-mono);
+      font-size: 10.5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .diff-add { color: var(--pi-success); }
+    .diff-del { color: var(--pi-error); }
+
+    .foot-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    /* Collapsible archive */
+    details.archive-box {
+      background: var(--pi-card);
+      border: 1px solid var(--pi-card-border);
+      border-radius: 8px;
+      padding: 6px 9px;
+    }
+
+    details.archive-box summary {
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--pi-fg-muted);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .archive-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .archive-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 6px;
+      border-radius: 6px;
+      background: var(--pi-muted);
+      font-size: 11px;
+    }
+
+    /* Drill-down detail view */
+    .detail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--pi-muted);
+      border: 1px solid var(--pi-border);
+      font-family: var(--pi-mono);
+      font-size: 10.5px;
+    }
+
+    .timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tl-row {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      background: var(--pi-muted);
+      font-size: 11px;
+    }
+
+    .tl-row.is-fail {
+      background: color-mix(in srgb, var(--pi-error) 10%, var(--pi-muted));
+      border: 1px solid color-mix(in srgb, var(--pi-error) 28%, transparent);
+    }
+
+    .spark-svg {
+      width: 100%;
+      height: 76px;
+      display: block;
+    }
+
+    .mini-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 10.5px;
+    }
+
+    .mini-table th, .mini-table td {
+      padding: 4px 4px;
+      border-bottom: 1px solid var(--pi-border);
+      text-align: left;
+    }
+
+    .mini-table th {
+      color: var(--pi-fg-muted);
+      font-weight: 500;
+    }
+
+    .verify-pre {
+      margin: 0;
+      padding: 6px 7px;
+      border-radius: 6px;
+      background: var(--pi-muted);
+      font-family: var(--pi-mono);
+      font-size: 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--pi-fg-muted);
+    }
+
+    /* Models & Presets */
+    .preset-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 6px;
+    }
+
+    .preset-kv {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      font-size: 10.5px;
+    }
+
+    .toggle-pill {
+      width: 28px;
+      height: 16px;
+      border-radius: 99px;
+      border: 1px solid var(--pi-border);
+      background: var(--pi-secondary);
+      position: relative;
+      padding: 0;
+      flex-shrink: 0;
+    }
+
+    .toggle-pill[aria-checked="true"] {
+      background: var(--pi-primary);
+      border-color: var(--pi-primary);
+    }
+
+    .toggle-knob {
+      position: absolute;
+      top: 1px;
+      left: 1px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #fff;
+      transition: transform 0.15s ease;
+    }
+
+    .toggle-pill[aria-checked="true"] .toggle-knob {
+      transform: translateX(12px);
+    }
+
+    /* Usage tab */
+    .usage-hero {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .usage-num {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .usage-3col {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .usage-stat {
+      padding: 6px 7px;
+      border-radius: 6px;
+      background: var(--pi-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 14px;
+      right: 14px;
+      padding: 7px 11px;
+      border-radius: 7px;
+      background: var(--pi-card);
+      border: 1px solid var(--pi-primary);
+      color: var(--pi-fg);
+      font-size: 11px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
+      z-index: 40;
+    }
+  </style>
+</head>
+<body>
+  <div class="proto-bar">
+    <div class="proto-left">
+      <span class="proto-badge">PROTOTYPE · MOCK DATA</span>
+      <span class="proto-note" id="proto-hint">Agy Pi v2 Sidecar 交互原型（严格只读 + Stop/关闭 · 无人工续聊框）</span>
+    </div>
+    <div class="proto-right">
+      <div class="seg-group" role="group" aria-label="Width">
+        <button class="seg-btn active" data-width="390">390px 窄栏</button>
+        <button class="seg-btn" data-width="520">520px</button>
+        <button class="seg-btn" data-width="full">720px</button>
+      </div>
+      <button class="btn" id="btn-step">+1 轮模拟</button>
+      <button class="btn" id="btn-reset">重置状态</button>
+      <button class="btn" id="btn-theme">Light / Dark</button>
+      <button class="btn" id="btn-lang">EN</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="sidecar-frame" id="frame">
+      <div class="shell" id="app"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (() => {
+      const I18N = {
+        zh: {
+          protoHint: 'Agy Pi v2 Sidecar 交互原型（严格只读 + Stop/关闭 · 无人工续聊框）',
+          tabWorkers: 'Workers',
+          tabModels: '模型与预设',
+          tabUsage: '用量',
+          kpiActive: '运行中',
+          kpiStandby: '待命可续聊',
+          kpiCost: '今日费用',
+          kpiDisk: 'jobs 占用',
+          secRunning: '运行中',
+          secStandby: '待命可续聊',
+          secArchived: '已归档（热会话已回收）',
+          btnStop: 'Stop',
+          btnClose: '关闭',
+          btnDetail: '详情 →',
+          btnBack: '← 返回列表',
+          btnCopyResume: '复制续聊命令',
+          btnCleanAll: '清理已结束',
+          wlOk: '白名单 ✓',
+          wlFail: '越界 ✗',
+          verifyPass: '验证 PASS',
+          verifyFail: '验证 FAIL',
+          verifyPending: '待验收',
+          turns: '轮次',
+          cache: '缓存',
+          speed: '速度',
+          cost: '费用',
+          free: 'Free',
+          sessionExpired: 'SESSION_EXPIRED（热文件已回收，不可续聊）',
+          secCurve: '逐轮上下文与缓存（实测可用）',
+          secTimeline: '脱敏工具调用时间线',
+          secDiff: '临时 Index 树快照增量 & 机械验收',
+          secModels: 'Magpie 模型花名册',
+          secPresets: '平铺 Runtime 预设（无继承树）',
+          badgeReviewer: '默认审查',
+          badgeWorker: '默认 Worker',
+          rangeToday: '今日',
+          range7d: '7天',
+          range30d: '30天',
+          unitUsd: 'USD',
+          unitAll: '含缓存',
+          unitNet: '净消耗',
+          uInput: '新鲜输入',
+          uCache: '缓存读取',
+          uOutput: '输出',
+          colModel: '模型',
+          colRuns: '任务',
+          colTurns: '均轮次',
+          colSpeed: '均 tok/s',
+          colTtft: '均 TTFT',
+          colCache: '缓存%',
+          colCost: '费用',
+          toastStopped: '已发送停止信号至监督进程（校验 pid+startTime）',
+          toastClosed: '已关闭并回收 session.jsonl（释放 {mb} MB，账本保留）',
+          toastCopied: '已复制：{cmd}',
+          toastStepped: '运行中 Worker 已推进 1 轮（可观察缓存命中与工具轨迹变化）',
+          toastCleaned: '已通过 CLI GC 回收全部待命热会话',
+        },
+        en: {
+          protoHint: 'Agy Pi v2 Sidecar Prototype (Read-only + Stop/Close · No inline resume box)',
+          tabWorkers: 'Workers',
+          tabModels: 'Models & Presets',
+          tabUsage: 'Usage',
+          kpiActive: 'Running',
+          kpiStandby: 'Standing by',
+          kpiCost: 'Today USD',
+          kpiDisk: 'jobs Disk',
+          secRunning: 'Active',
+          secStandby: 'Standing by (Resumable)',
+          secArchived: 'Archived (Hot session reclaimed)',
+          btnStop: 'Stop',
+          btnClose: 'Close',
+          btnDetail: 'Inspect →',
+          btnBack: '← Back',
+          btnCopyResume: 'Copy resume cmd',
+          btnCleanAll: 'GC Idle',
+          wlOk: 'Whitelist ✓',
+          wlFail: 'Out-of-scope ✗',
+          verifyPass: 'Verify PASS',
+          verifyFail: 'Verify FAIL',
+          verifyPending: 'Pending verify',
+          turns: 'Turns',
+          cache: 'Cache',
+          speed: 'Speed',
+          cost: 'Cost',
+          free: 'Free',
+          sessionExpired: 'SESSION_EXPIRED (Hot files reclaimed)',
+          secCurve: 'Per-turn Context & Cache (Verified)',
+          secTimeline: 'Redacted Tool Timeline',
+          secDiff: 'Temp-Index Tree Diff & Mechanical Verify',
+          secModels: 'Magpie Model Roster',
+          secPresets: 'Flat Runtime Presets (No inheritance)',
+          badgeReviewer: 'Default Reviewer',
+          badgeWorker: 'Default Worker',
+          rangeToday: 'Today',
+          range7d: '7d',
+          range30d: '30d',
+          unitUsd: 'USD',
+          unitAll: 'With Cache',
+          unitNet: 'Net',
+          uInput: 'Fresh In',
+          uCache: 'Cache Read',
+          uOutput: 'Output',
+          colModel: 'Model',
+          colRuns: 'Runs',
+          colTurns: 'Avg Turns',
+          colSpeed: 'Avg tok/s',
+          colTtft: 'Avg TTFT',
+          colCache: 'Cache%',
+          colCost: 'Cost',
+          toastStopped: 'Stop signal dispatched to supervisor (pid+startTime verified)',
+          toastClosed: 'Closed & reclaimed session.jsonl (freed {mb} MB; ledger kept)',
+          toastCopied: 'Copied: {cmd}',
+          toastStepped: 'Simulated +1 turn on running worker',
+          toastCleaned: 'Reclaimed all idle hot sessions via CLI GC',
+        },
+      };
+
+      const INITIAL_DATA = () => ({
+        tab: 'workers',
+        selectedJobId: null,
+        lang: 'zh',
+        usageRange: 'today',
+        usageUnit: 'usd',
+        archiveOpen: false,
+        gateway: { online: true, latencyMs: 1, piVersion: '1.1.0' },
+        diskCapMb: 100,
+        jobs: [
+          {
+            id: 'job-9f3a1c',
+            title: '实现 core/jobs.mjs 锁与状态快照',
+            status: 'running',
+            preset: 'worker',
+            model: 'channel-a/worker-pro',
+            thinking: 'high',
+            currentTool: 'edit',
+            currentTarget: 'core/jobs.mjs (atomic state snapshot)',
+            elapsedSec: 74,
+            alert: 'edit 重试×2',
+            turns: 6,
+            maxTurns: 20,
+            ctxUsed: 46200,
+            ctxCached: 38800,
+            ctxMax: 256000,
+            compactions: 0,
+            cacheHitPct: 84,
+            tokPerSec: 62.4,
+            ttftSec: 1.4,
+            costUsd: 0.031,
+            isFree: false,
+            hotSizeMb: 4.8,
+            diffAdd: 118,
+            diffDel: 19,
+            files: [
+              { code: 'A', path: 'core/jobs.mjs' },
+              { code: 'M', path: 'core/runner.mjs' },
+              { code: 'A', path: 'test/jobs.test.mjs' },
+            ],
+            whitelistOk: true,
+            verifyStatus: 'pending',
+            verifyCmd: 'node --test test/jobs.test.mjs',
+            verifyTail: '(Worker 运行中，退出后由监督进程自动执行)',
+            turnSeries: [
+              { turn: 1, total: 14200, cached: 0, ttft: 1.9, tps: 58.1 },
+              { turn: 2, total: 21400, cached: 13800, ttft: 1.3, tps: 64.0 },
+              { turn: 3, total: 28900, cached: 20900, ttft: 1.5, tps: 60.2 },
+              { turn: 4, total: 35600, cached: 28100, ttft: 1.2, tps: 63.5 },
+              { turn: 5, total: 41000, cached: 34400, ttft: 1.4, tps: 61.8 },
+              { turn: 6, total: 46200, cached: 38800, ttft: 1.4, tps: 62.4 },
+            ],
+            timeline: [
+              { tool: 'read', target: 'core/runner.mjs:580-660', ms: 18, ok: true },
+              { tool: 'mcp:web', target: 'search "node fs open O_EXCL lockfile"', ms: 1420, ok: true },
+              { tool: 'write', target: 'core/jobs.mjs', ms: 24, ok: true },
+              { tool: 'edit', target: 'core/runner.mjs (stale target)', ms: 19, ok: false },
+              { tool: 'edit', target: 'core/runner.mjs (retry #2)', ms: 21, ok: true },
+              { tool: 'bash', target: 'node --test test/jobs.test.mjs', ms: 610, ok: true },
+            ],
+          },
+          {
+            id: 'job-7c2d04',
+            title: '补齐 Seatbelt 洁净室代理隔离单测',
+            status: 'standing_by',
+            verdict: 'DONE',
+            preset: 'worker',
+            model: 'channel-b/fast-coder',
+            thinking: 'medium',
+            currentTool: 'done',
+            currentTarget: '已完成并待主控验收',
+            elapsedSec: 51,
+            alert: '',
+            turns: 5,
+            maxTurns: 15,
+            ctxUsed: 31800,
+            ctxCached: 27900,
+            ctxMax: 200000,
+            compactions: 0,
+            cacheHitPct: 88,
+            tokPerSec: 94.2,
+            ttftSec: 0.8,
+            costUsd: 0.008,
+            isFree: false,
+            hotSizeMb: 3.4,
+            diffAdd: 72,
+            diffDel: 11,
+            files: [
+              { code: 'M', path: 'core/runner.mjs' },
+              { code: 'M', path: 'test/runner.test.mjs' },
+            ],
+            whitelistOk: true,
+            verifyStatus: 'pass',
+            verifyCmd: 'node --test test/runner.test.mjs',
+            verifyTail: 'ok 14 - clean-room seatbelt strips HTTP_PROXY & restricts localhost port\n# pass 14 / fail 0',
+            turnSeries: [
+              { turn: 1, total: 11200, cached: 0, ttft: 1.0, tps: 89.4 },
+              { turn: 2, total: 18900, cached: 10900, ttft: 0.7, tps: 96.1 },
+              { turn: 3, total: 24100, cached: 18200, ttft: 0.8, tps: 93.8 },
+              { turn: 4, total: 28500, cached: 23700, ttft: 0.8, tps: 95.0 },
+              { turn: 5, total: 31800, cached: 27900, ttft: 0.8, tps: 94.2 },
+            ],
+            timeline: [
+              { tool: 'read', target: 'core/runner.mjs:295-415', ms: 14, ok: true },
+              { tool: 'edit', target: 'core/runner.mjs', ms: 22, ok: true },
+              { tool: 'edit', target: 'test/runner.test.mjs', ms: 20, ok: true },
+              { tool: 'bash', target: 'node --test test/runner.test.mjs', ms: 480, ok: true },
+            ],
+          },
+          {
+            id: 'job-4e8b19',
+            title: '迁移 bin/agy-pi.mjs worker 子命令参数解析',
+            status: 'standing_by',
+            verdict: 'BLOCKED',
+            preset: 'worker',
+            model: 'free/smoke-coder',
+            thinking: 'high',
+            currentTool: 'handback',
+            currentTarget: '触发停机条件：验证连败 2 次（缺 --write-allow 解析）',
+            elapsedSec: 112,
+            alert: 'BLOCKED · 验证连败×2',
+            turns: 9,
+            maxTurns: 15,
+            ctxUsed: 58400,
+            ctxCached: null,
+            ctxMax: 128000,
+            compactions: 1,
+            cacheHitPct: null,
+            tokPerSec: 41.5,
+            ttftSec: 2.3,
+            costUsd: 0,
+            isFree: true,
+            hotSizeMb: 6.2,
+            diffAdd: 49,
+            diffDel: 6,
+            files: [
+              { code: 'M', path: 'bin/agy-pi.mjs' },
+              { code: 'M', path: 'README.md' },
+            ],
+            whitelistOk: false,
+            verifyStatus: 'fail',
+            verifyCmd: 'node --test test/cli.test.mjs',
+            verifyTail: 'not ok 3 - worker run parses repeatable --write-allow\n  AssertionError: expected array, got string\n[Whitelist Check] OUT OF SCOPE: README.md',
+            turnSeries: [
+              { turn: 1, total: 19000, cached: 0, ttft: 2.6, tps: 39.2 },
+              { turn: 4, total: 48000, cached: 0, ttft: 2.1, tps: 42.8 },
+              { turn: 6, total: 29000, cached: 0, ttft: 2.4, tps: 40.5 },
+              { turn: 9, total: 58400, cached: 0, ttft: 2.3, tps: 41.5 },
+            ],
+            timeline: [
+              { tool: 'read', target: 'bin/agy-pi.mjs:230-290', ms: 15, ok: true },
+              { tool: 'edit', target: 'bin/agy-pi.mjs', ms: 26, ok: true },
+              { tool: 'bash', target: 'node --test test/cli.test.mjs (fail #1)', ms: 530, ok: false },
+              { tool: 'edit', target: 'README.md [out-of-whitelist]', ms: 18, ok: true },
+              { tool: 'bash', target: 'node --test test/cli.test.mjs (fail #2 -> stop)', ms: 510, ok: false },
+            ],
+          },
+          {
+            id: 'job-1a0f77',
+            title: '修复 catalog.mjs 缓存签名竞态',
+            status: 'archived',
+            verdict: 'DONE',
+            preset: 'worker',
+            model: 'channel-b/fast-coder',
+            thinking: 'medium',
+            currentTool: 'closed',
+            currentTarget: 'session.jsonl 已回收',
+            elapsedSec: 38,
+            alert: '',
+            turns: 4,
+            maxTurns: 15,
+            ctxUsed: 24100,
+            ctxCached: 20400,
+            ctxMax: 200000,
+            compactions: 0,
+            cacheHitPct: 85,
+            tokPerSec: 91.0,
+            ttftSec: 0.9,
+            costUsd: 0.005,
+            isFree: false,
+            hotSizeMb: 0,
+            diffAdd: 18,
+            diffDel: 9,
+            files: [{ code: 'M', path: 'core/catalog.mjs' }],
+            whitelistOk: true,
+            verifyStatus: 'pass',
+            verifyCmd: 'node --test test/catalog.test.mjs',
+            verifyTail: '# pass 11 / fail 0',
+            turnSeries: [],
+            timeline: [
+              { tool: 'read', target: 'core/catalog.mjs:180-210', ms: 12, ok: true },
+              { tool: 'edit', target: 'core/catalog.mjs', ms: 17, ok: true },
+              { tool: 'bash', target: 'node --test test/catalog.test.mjs', ms: 420, ok: true },
+            ],
+          },
+        ],
+        models: [
+          { id: 'channel-a/worker-pro', name: 'Worker Pro', ctx: '256K', cost: '$0.8/$3.2', free: false, enabled: true, defaultReviewer: true, defaultWorker: false, effort: 'high', levels: ['low', 'med', 'high', 'max'] },
+          { id: 'channel-b/fast-coder', name: 'Fast Coder', ctx: '200K', cost: '$0.3/$1.2', free: false, enabled: true, defaultReviewer: false, defaultWorker: true, effort: 'med', levels: ['low', 'med', 'high'] },
+          { id: 'free/smoke-coder', name: 'Smoke Coder', ctx: '128K', cost: 'Free', free: true, enabled: true, defaultReviewer: false, defaultWorker: false, effort: 'high', levels: ['med', 'high'] },
+        ],
+        usage: {
+          today: { usd: 0.42, freshIn: 248000, cacheRead: 1180000, output: 64000, byModel: [
+            { model: 'channel-a/worker-pro', runs: 4, avgTurns: 6.5, speed: 63.1, ttft: 1.4, cachePct: 83, usd: 0.31 },
+            { model: 'channel-b/fast-coder', runs: 7, avgTurns: 4.8, speed: 92.4, ttft: 0.8, cachePct: 87, usd: 0.11 },
+            { model: 'free/smoke-coder', runs: 3, avgTurns: 8.0, speed: 42.0, ttft: 2.2, cachePct: null, usd: 0 },
+          ]},
+          '7d': { usd: 2.86, freshIn: 1720000, cacheRead: 8450000, output: 412000, byModel: [
+            { model: 'channel-a/worker-pro', runs: 22, avgTurns: 6.2, speed: 61.8, ttft: 1.5, cachePct: 82, usd: 2.14 },
+            { model: 'channel-b/fast-coder', runs: 41, avgTurns: 5.1, speed: 91.0, ttft: 0.9, cachePct: 86, usd: 0.72 },
+            { model: 'free/smoke-coder', runs: 16, avgTurns: 7.4, speed: 43.2, ttft: 2.1, cachePct: null, usd: 0 },
+          ]},
+          '30d': { usd: 11.4, freshIn: 6910000, cacheRead: 34200000, output: 1680000, byModel: [
+            { model: 'channel-a/worker-pro', runs: 88, avgTurns: 6.4, speed: 62.5, ttft: 1.4, cachePct: 83, usd: 8.6 },
+            { model: 'channel-b/fast-coder', runs: 152, avgTurns: 4.9, speed: 93.2, ttft: 0.8, cachePct: 88, usd: 2.8 },
+            { model: 'free/smoke-coder', runs: 54, avgTurns: 7.6, speed: 41.9, ttft: 2.2, cachePct: null, usd: 0 },
+          ]},
+        },
+      });
+
+      let state = INITIAL_DATA();
+      let toastTimer = null;
+
+      const t = (key, vars = {}) => {
+        let s = (I18N[state.lang] && I18N[state.lang][key]) || key;
+        for (const [k, v] of Object.entries(vars)) s = s.replace(`{${k}}`, String(v));
+        return s;
+      };
+
+      const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      const fmtTok = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+      const fmtUsd = (n, isFree) => isFree ? t('free') : `$${Number(n).toFixed(n > 0 && n < 0.01 ? 3 : 2)}`;
+      const fmtSec = (s) => s >= 60 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s` : `${s}s`;
+
+      function showToast(msg) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.remove('hidden');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+      }
+
+      function renderHeader() {
+        return `
+          <header class="header">
+            <div class="header-left">
+              <h1 class="title">Agy Pi</h1>
+              <span class="ver tabular-nums">v2.0-proto</span>
+              <span class="gw-pill tabular-nums">
+                <span class="dot ${state.gateway.online ? 'dot-ok' : 'dot-err'}"></span>
+                <span class="mono">pi ${esc(state.gateway.piVersion)}</span>
+                <span>· ${state.gateway.latencyMs}ms</span>
+              </span>
+            </div>
+            <div class="header-right">
+              <nav class="seg-group" role="tablist">
+                <button class="seg-btn ${state.tab === 'workers' ? 'active' : ''}" data-tab="workers">${esc(t('tabWorkers'))}</button>
+                <button class="seg-btn ${state.tab === 'models' ? 'active' : ''}" data-tab="models">${esc(t('tabModels'))}</button>
+                <button class="seg-btn ${state.tab === 'usage' ? 'active' : ''}" data-tab="usage">${esc(t('tabUsage'))}</button>
+              </nav>
+            </div>
+          </header>
+        `;
+      }
+
+      function renderJobCard(j) {
+        const isRun = j.status === 'running';
+        const isBlocked = j.verdict === 'BLOCKED' || j.verifyStatus === 'fail' || !j.whitelistOk;
+        const pct = Math.min(100, (j.ctxUsed / j.ctxMax) * 100);
+        const cachePctBar = j.ctxCached != null ? Math.min(pct, (j.ctxCached / j.ctxMax) * 100) : 0;
+        const freshPctBar = Math.max(0, pct - cachePctBar);
+        const dotCls = isRun ? 'dot-pulse' : (j.verdict === 'BLOCKED' ? 'dot-warn' : 'dot-ok');
+        const cacheStr = j.cacheHitPct != null ? `${j.cacheHitPct}%` : '—';
+        const verifyPill = j.verifyStatus === 'pass'
+          ? `<span class="pill pill-ok">${esc(t('verifyPass'))}</span>`
+          : j.verifyStatus === 'fail'
+            ? `<span class="pill pill-err">${esc(t('verifyFail'))}</span>`
+            : `<span class="pill">${esc(t('verifyPending'))}</span>`;
+
+        return `
+          <article class="card ${isRun ? 'is-running' : (isBlocked ? 'is-blocked' : '')}">
+            <div class="card-top">
+              <div class="card-title-wrap">
+                <span class="dot ${dotCls}"></span>
+                <span class="job-title" title="${esc(j.title)}">${esc(j.title)}</span>
+              </div>
+              <span class="pill mono">${esc(j.preset)}</span>
+            </div>
+
+            <div class="badges-row">
+              <span class="pill mono">${esc(j.model)} · ${esc(j.thinking)}</span>
+              ${j.alert ? `<span class="pill pill-warn">${esc(j.alert)}</span>` : ''}
+              <span class="pill ${j.whitelistOk ? 'pill-ok' : 'pill-err'}">${esc(j.whitelistOk ? t('wlOk') : t('wlFail'))}</span>
+              ${verifyPill}
+            </div>
+
+            <div class="activity-row">
+              <div class="activity-left">
+                <span class="tool-tag">${esc(j.currentTool)}</span>
+                <span class="activity-target" title="${esc(j.currentTarget)}">${esc(j.currentTarget)}</span>
+              </div>
+              <span class="activity-time tabular-nums">${esc(fmtSec(j.elapsedSec))}</span>
+            </div>
+
+            <div class="ctx-row">
+              <div class="progress-track" title="Cached ${j.ctxCached != null ? fmtTok(j.ctxCached) : '—'} / Total ${fmtTok(j.ctxUsed)} / ${fmtTok(j.ctxMax)}">
+                <div class="seg-cache" style="width:${cachePctBar.toFixed(1)}%"></div>
+                <div class="seg-fresh" style="width:${freshPctBar.toFixed(1)}%"></div>
+              </div>
+              <div class="metrics-line tabular-nums">
+                <span>${esc(t('turns'))} <strong>${j.turns}/${j.maxTurns}</strong>${j.compactions ? ` · ↻${j.compactions}` : ''}</span>
+                <span>${esc(t('cache'))} <strong>${esc(cacheStr)}</strong></span>
+                <span title="TTFT ${j.ttftSec}s · incl. reasoning">${esc(t('speed'))} <strong>${j.tokPerSec.toFixed(1)}</strong> t/s</span>
+                <span><strong>${esc(fmtUsd(j.costUsd, j.isFree))}</strong></span>
+              </div>
+            </div>
+
+            <div class="card-foot">
+              <div class="diff-stat tabular-nums">
+                <span class="diff-add">+${j.diffAdd}</span>
+                <span class="diff-del">-${j.diffDel}</span>
+                <span style="color:var(--pi-fg-muted)">· ${j.files.length} files · ${j.hotSizeMb.toFixed(1)}MB</span>
+              </div>
+              <div class="foot-actions">
+                ${isRun
+                  ? `<button class="btn btn-danger" data-action="stop-job" data-id="${esc(j.id)}">${esc(t('btnStop'))}</button>`
+                  : `<button class="btn" data-action="close-job" data-id="${esc(j.id)}">${esc(t('btnClose'))}</button>`
+                }
+                <button class="btn" data-action="inspect-job" data-id="${esc(j.id)}">${esc(t('btnDetail'))}</button>
+              </div>
+            </div>
+          </article>
+        `;
+      }
+
+      function renderSparkline(series, maxCtx) {
+        if (!series || series.length < 2) return '';
+        const w = 340, h = 72, pad = 6;
+        const maxVal = Math.max(...series.map(p => p.total), maxCtx * 0.35);
+        const x = (i) => pad + (i / (series.length - 1)) * (w - pad * 2);
+        const y = (v) => h - pad - (v / maxVal) * (h - pad * 2);
+        const totPts = series.map((p, i) => `${x(i).toFixed(1)},${y(p.total).toFixed(1)}`).join(' ');
+        const cachePts = series.map((p, i) => `${x(i).toFixed(1)},${y(p.cached || 0).toFixed(1)}`).join(' ');
+        return `
+          <svg class="spark-svg" viewBox="0 0 ${w} ${h}" aria-label="Context and cache curve">
+            <polyline fill="none" stroke="var(--pi-chart-1)" stroke-width="2" points="${totPts}" />
+            <polyline fill="none" stroke="var(--pi-chart-2)" stroke-width="1.8" stroke-dasharray="3 2" points="${cachePts}" />
+          </svg>
+        `;
+      }
+
+      function renderJobDetail(j) {
+        const isArchived = j.status === 'archived';
+        const resumeCmd = `agy-pi worker resume ${j.id} "<follow-up>" --json`;
+        return `
+          <div class="detail-head">
+            <button class="btn" data-action="back-workers">${esc(t('btnBack'))}</button>
+            <span class="mono" style="color:var(--pi-fg-muted)">${esc(j.id)} · ${esc(j.status)}</span>
+          </div>
+
+          <article class="card">
+            <div class="job-title">${esc(j.title)}</div>
+            <div class="badges-row">
+              <span class="pill mono">${esc(j.model)} · ${esc(j.thinking)}</span>
+              <span class="pill ${j.whitelistOk ? 'pill-ok' : 'pill-err'}">${esc(j.whitelistOk ? t('wlOk') : t('wlFail'))}</span>
+              <span class="pill ${j.verifyStatus === 'pass' ? 'pill-ok' : (j.verifyStatus === 'fail' ? 'pill-err' : '')}">${esc(j.verifyStatus.toUpperCase())}</span>
+            </div>
+            <div class="cmd-box">
+              <span class="truncate">${esc(isArchived ? t('sessionExpired') : resumeCmd)}</span>
+              <button class="btn" data-action="copy-cmd" data-cmd="${esc(resumeCmd)}" ${isArchived ? 'disabled' : ''}>${esc(t('btnCopyResume'))}</button>
+            </div>
+          </article>
+
+          ${j.turnSeries.length >= 2 ? `
+            <article class="card">
+              <div class="sec-title">${esc(t('secCurve'))}</div>
+              ${renderSparkline(j.turnSeries, j.ctxMax)}
+              <table class="mini-table tabular-nums">
+                <thead><tr><th>#</th><th class="text-right">Ctx</th><th class="text-right">Cached</th><th class="text-right">TTFT</th><th class="text-right">tok/s</th></tr></thead>
+                <tbody>
+                  ${j.turnSeries.map(r => `<tr><td>${r.turn}</td><td class="text-right">${fmtTok(r.total)}</td><td class="text-right">${j.cacheHitPct != null ? fmtTok(r.cached) : '—'}</td><td class="text-right">${r.ttft.toFixed(1)}s</td><td class="text-right">${r.tps.toFixed(1)}</td></tr>`).join('')}
+                </tbody>
+              </table>
+            </article>
+          ` : ''}
+
+          <article class="card">
+            <div class="sec-title">${esc(t('secTimeline'))}</div>
+            <div class="timeline">
+              ${j.timeline.map(ev => `
+                <div class="tl-row ${ev.ok ? '' : 'is-fail'}">
+                  <span class="tool-tag">${esc(ev.tool)}</span>
+                  <span class="truncate" title="${esc(ev.target)}">${esc(ev.target)}</span>
+                  <span class="tabular-nums" style="color:${ev.ok ? 'var(--pi-fg-muted)' : 'var(--pi-error)'}">${ev.ok ? '✓' : '✗'} ${ev.ms}ms</span>
+                </div>
+              `).join('')}
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="sec-title">${esc(t('secDiff'))}</div>
+            <div class="badges-row">
+              ${j.files.map(f => `<span class="pill mono">${esc(f.code)} ${esc(f.path)}</span>`).join('')}
+            </div>
+            <pre class="verify-pre">$ ${esc(j.verifyCmd)}\n${esc(j.verifyTail)}</pre>
+          </article>
+        `;
+      }
+
+      function renderWorkersTab() {
+        if (state.selectedJobId) {
+          const found = state.jobs.find(j => j.id === state.selectedJobId);
+          if (found) return renderJobDetail(found);
+          state.selectedJobId = null;
+        }
+        const running = state.jobs.filter(j => j.status === 'running');
+        const standby = state.jobs.filter(j => j.status === 'standing_by' || j.status === 'stopped');
+        const archived = state.jobs.filter(j => j.status === 'archived');
+        const diskMb = state.jobs.reduce((acc, j) => acc + (j.hotSizeMb || 0), 0);
+        const diskPct = Math.min(100, (diskMb / state.diskCapMb) * 100);
+        const todayUsd = state.usage.today.usd;
+
+        return `
+          <div class="summary-strip tabular-nums">
+            <div class="kpi-box"><span class="kpi-label">${esc(t('kpiActive'))}</span><span class="kpi-val">${running.length}</span></div>
+            <div class="kpi-box"><span class="kpi-label">${esc(t('kpiStandby'))}</span><span class="kpi-val">${standby.length}</span></div>
+            <div class="kpi-box"><span class="kpi-label">${esc(t('kpiCost'))}</span><span class="kpi-val">$${todayUsd.toFixed(2)}</span></div>
+            <div class="kpi-box">
+              <span class="kpi-label">${esc(t('kpiDisk'))}</span>
+              <span class="kpi-val" style="font-size:11.5px">${diskMb.toFixed(1)} / ${state.diskCapMb}MB</span>
+              <div class="disk-bar"><div class="disk-fill" style="width:${diskPct.toFixed(1)}%"></div></div>
+            </div>
+          </div>
+
+          ${running.length ? `
+            <div class="sec-head"><span class="sec-title">${esc(t('secRunning'))} <span class="count-pill tabular-nums">${running.length}</span></span></div>
+            ${running.map(renderJobCard).join('')}
+          ` : ''}
+
+          <div class="sec-head">
+            <span class="sec-title">${esc(t('secStandby'))} <span class="count-pill tabular-nums">${standby.length}</span></span>
+            ${standby.length ? `<button class="btn-ghost" data-action="gc-idle">${esc(t('btnCleanAll'))}</button>` : ''}
+          </div>
+          ${standby.length ? standby.map(renderJobCard).join('') : `<div class="card" style="color:var(--pi-fg-muted)">—</div>`}
+
+          <details class="archive-box" id="archive-details" ${state.archiveOpen ? 'open' : ''}>
+            <summary>
+              <span>${esc(t('secArchived'))} (${archived.length})</span>
+              <span>${state.archiveOpen ? '▾' : '▸'}</span>
+            </summary>
+            <div class="archive-list">
+              ${archived.map(j => `
+                <div class="archive-row">
+                  <span class="truncate">${esc(j.title)}</span>
+                  <span class="tabular-nums" style="color:var(--pi-fg-muted);flex-shrink:0">
+                    ${esc(fmtUsd(j.costUsd, j.isFree))} · <button class="btn-ghost" data-action="inspect-job" data-id="${esc(j.id)}">${esc(t('btnDetail'))}</button>
+                  </span>
+                </div>
+              `).join('')}
+            </div>
+          </details>
+        `;
+      }
+
+      function renderModelsTab() {
+        return `
+          <div class="sec-head"><span class="sec-title">${esc(t('secModels'))}</span></div>
+          ${state.models.map(m => `
+            <article class="card">
+              <div class="card-top">
+                <div class="card-title-wrap">
+                  <span class="dot ${m.enabled ? 'dot-ok' : 'dot-muted'}"></span>
+                  <span class="job-title">${esc(m.name)}</span>
+                  <span class="mono" style="font-size:10.5px;color:var(--pi-fg-muted)">${esc(m.id)}</span>
+                </div>
+                <button class="toggle-pill" role="switch" aria-checked="${m.enabled}" data-action="toggle-model" data-id="${esc(m.id)}"><span class="toggle-knob"></span></button>
+              </div>
+              <div class="card-foot" style="border-top:0;padding-top:0">
+                <div class="badges-row">
+                  <span class="pill tabular-nums">${esc(m.ctx)}</span>
+                  <span class="pill ${m.free ? 'pill-ok' : ''} tabular-nums">${esc(m.cost)}</span>
+                  ${m.defaultReviewer ? `<span class="pill pill-primary">${esc(t('badgeReviewer'))}</span>` : ''}
+                  ${m.defaultWorker ? `<span class="pill pill-ok">${esc(t('badgeWorker'))}</span>` : ''}
+                </div>
+                <div class="seg-group">
+                  ${m.levels.map(lv => `<button class="seg-btn ${m.effort === lv ? 'active' : ''}" data-action="set-effort" data-id="${esc(m.id)}" data-lv="${esc(lv)}">${esc(lv)}</button>`).join('')}
+                </div>
+              </div>
+            </article>
+          `).join('')}
+
+          <div class="sec-head"><span class="sec-title">${esc(t('secPresets'))}</span></div>
+          <div class="preset-grid">
+            <article class="card">
+              <div class="card-top">
+                <span class="job-title mono">clean-room</span>
+                <span class="pill">Review / Bench</span>
+              </div>
+              <div class="preset-kv">
+                <span class="pill">read,grep,find,ls</span>
+                <span class="pill">Offline Seatbelt (Gateway port only)</span>
+                <span class="pill">Zero MCP / Zero Skills</span>
+                <span class="pill">No HTTP_PROXY</span>
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-top">
+                <span class="job-title mono">worker</span>
+                <span class="pill pill-ok">Default Coding Worker</span>
+              </div>
+              <div class="preset-kv">
+                <span class="pill">read,edit,write,bash,grep,find,ls</span>
+                <span class="pill">Host-side localhost Web/GitHub MCP</span>
+                <span class="pill">PATH optional agy-fast</span>
+                <span class="pill">Dynamic compaction ≤25%</span>
+                <span class="pill">timeoutSec=0 · turn_end maxTurns</span>
+                <span class="pill">Per-job O_EXCL lock + rw jobs/&lt;id&gt;/</span>
+              </div>
+            </article>
+          </div>
+        `;
+      }
+
+      function renderUsageTab() {
+        const u = state.usage[state.usageRange];
+        const totalAll = u.freshIn + u.cacheRead + u.output;
+        const totalNet = u.freshIn + u.output;
+        const cacheRate = Math.round((u.cacheRead / Math.max(1, u.freshIn + u.cacheRead)) * 100);
+        const heroVal = state.usageUnit === 'usd' ? `$${u.usd.toFixed(2)}` : fmtTok(state.usageUnit === 'all' ? totalAll : totalNet);
+        const heroUnit = state.usageUnit === 'usd' ? 'API USD' : 'tokens';
+
+        return `
+          <div class="sec-head">
+            <div class="seg-group">
+              ${[['today', 'rangeToday'], ['7d', 'range7d'], ['30d', 'range30d']].map(([k, l]) =>
+                `<button class="seg-btn ${state.usageRange === k ? 'active' : ''}" data-urange="${k}">${esc(t(l))}</button>`
+              ).join('')}
+            </div>
+            <div class="seg-group">
+              ${[['usd', 'unitUsd'], ['all', 'unitAll'], ['net', 'unitNet']].map(([k, l]) =>
+                `<button class="seg-btn ${state.usageUnit === k ? 'active' : ''}" data-uunit="${k}">${esc(t(l))}</button>`
+              ).join('')}
+            </div>
+          </div>
+
+          <article class="card">
+            <div class="usage-hero tabular-nums">
+              <div><span class="usage-num">${esc(heroVal)}</span> <span style="color:var(--pi-fg-muted)">${esc(heroUnit)}</span></div>
+              <span class="pill pill-ok">${esc(t('cache'))} ${cacheRate}%</span>
+            </div>
+            <div class="usage-3col tabular-nums">
+              <div class="usage-stat"><span class="kpi-label">${esc(t('uInput'))}</span><strong>${fmtTok(u.freshIn)}</strong></div>
+              <div class="usage-stat"><span class="kpi-label">${esc(t('uCache'))}</span><strong>${fmtTok(u.cacheRead)}</strong></div>
+              <div class="usage-stat"><span class="kpi-label">${esc(t('uOutput'))}</span><strong>${fmtTok(u.output)}</strong></div>
+            </div>
+          </article>
+
+          <article class="card">
+            <table class="mini-table tabular-nums">
+              <thead>
+                <tr>
+                  <th>${esc(t('colModel'))}</th>
+                  <th class="text-right">${esc(t('colRuns'))}</th>
+                  <th class="text-right">${esc(t('colTurns'))}</th>
+                  <th class="text-right">${esc(t('colSpeed'))}</th>
+                  <th class="text-right">${esc(t('colTtft'))}</th>
+                  <th class="text-right">${esc(t('colCache'))}</th>
+                  <th class="text-right">${esc(t('colCost'))}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${u.byModel.map(r => `
+                  <tr>
+                    <td class="mono truncate" style="max-width:110px" title="${esc(r.model)}">${esc(r.model.split('/').pop())}</td>
+                    <td class="text-right">${r.runs}</td>
+                    <td class="text-right">${r.avgTurns.toFixed(1)}</td>
+                    <td class="text-right">${r.speed.toFixed(1)}</td>
+                    <td class="text-right">${r.ttft.toFixed(1)}s</td>
+                    <td class="text-right">${r.cachePct != null ? `${r.cachePct}%` : '—'}</td>
+                    <td class="text-right">${esc(r.usd === 0 ? t('free') : `$${r.usd.toFixed(2)}`)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </article>
+        `;
+      }
+
+      function render() {
+        document.getElementById('proto-hint').textContent = t('protoHint');
+        document.getElementById('btn-lang').textContent = state.lang === 'zh' ? 'EN' : '中';
+        const body = state.tab === 'workers' ? renderWorkersTab()
+          : state.tab === 'models' ? renderModelsTab()
+          : renderUsageTab();
+        document.getElementById('app').innerHTML = `${renderHeader()}${body}`;
+        const det = document.getElementById('archive-details');
+        if (det) det.addEventListener('toggle', () => { state.archiveOpen = det.open; });
+      }
+
+      document.addEventListener('click', (e) => {
+        const wBtn = e.target.closest('[data-width]');
+        if (wBtn) {
+          document.querySelectorAll('[data-width]').forEach(b => b.classList.remove('active'));
+          wBtn.classList.add('active');
+          const frame = document.getElementById('frame');
+          frame.classList.remove('w-520', 'w-full');
+          if (wBtn.dataset.width === '520') frame.classList.add('w-520');
+          if (wBtn.dataset.width === 'full') frame.classList.add('w-full');
+          return;
+        }
+        const tabBtn = e.target.closest('[data-tab]');
+        if (tabBtn) { state.tab = tabBtn.dataset.tab; state.selectedJobId = null; render(); return; }
+        const urBtn = e.target.closest('[data-urange]');
+        if (urBtn) { state.usageRange = urBtn.dataset.urange; render(); return; }
+        const uuBtn = e.target.closest('[data-uunit]');
+        if (uuBtn) { state.usageUnit = uuBtn.dataset.uunit; render(); return; }
+
+        const act = e.target.closest('[data-action]');
+        if (!act) return;
+        const { action, id, lv, cmd } = act.dataset;
+
+        if (action === 'inspect-job') { state.selectedJobId = id; render(); return; }
+        if (action === 'back-workers') { state.selectedJobId = null; render(); return; }
+        if (action === 'stop-job') {
+          const j = state.jobs.find(x => x.id === id);
+          if (j) {
+            j.status = 'stopped';
+            j.currentTool = 'stopped';
+            j.currentTarget = '已被人工中止（可关闭回收）';
+            j.alert = 'STOPPED';
+            showToast(t('toastStopped'));
+            render();
+          }
+          return;
+        }
+        if (action === 'close-job') {
+          const j = state.jobs.find(x => x.id === id);
+          if (j) {
+            const freed = j.hotSizeMb.toFixed(1);
+            j.status = 'archived';
+            j.hotSizeMb = 0;
+            j.currentTool = 'closed';
+            j.currentTarget = 'session.jsonl 已回收';
+            showToast(t('toastClosed', { mb: freed }));
+            render();
+          }
+          return;
+        }
+        if (action === 'gc-idle') {
+          for (const j of state.jobs) {
+            if (j.status === 'standing_by' || j.status === 'stopped') {
+              j.status = 'archived';
+              j.hotSizeMb = 0;
+            }
+          }
+          showToast(t('toastCleaned'));
+          render();
+          return;
+        }
+        if (action === 'copy-cmd') {
+          if (navigator.clipboard?.writeText) navigator.clipboard.writeText(cmd).catch(() => {});
+          showToast(t('toastCopied', { cmd }));
+          return;
+        }
+        if (action === 'toggle-model') {
+          const m = state.models.find(x => x.id === id);
+          if (m) { m.enabled = !m.enabled; render(); }
+          return;
+        }
+        if (action === 'set-effort') {
+          const m = state.models.find(x => x.id === id);
+          if (m && lv) { m.effort = lv; render(); }
+        }
+      });
+
+      document.getElementById('btn-theme').addEventListener('click', () => {
+        const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        document.documentElement.dataset.theme = cur;
+      });
+
+      document.getElementById('btn-lang').addEventListener('click', () => {
+        state.lang = state.lang === 'zh' ? 'en' : 'zh';
+        render();
+      });
+
+      document.getElementById('btn-step').addEventListener('click', () => {
+        const runJob = state.jobs.find(j => j.status === 'running');
+        if (!runJob) return;
+        runJob.turns += 1;
+        runJob.elapsedSec += 14;
+        runJob.ctxUsed += 5400;
+        runJob.ctxCached += 4900;
+        runJob.cacheHitPct = Math.min(94, Math.round((runJob.ctxCached / runJob.ctxUsed) * 100));
+        runJob.costUsd = Number((runJob.costUsd + 0.005).toFixed(3));
+        runJob.hotSizeMb = Number((runJob.hotSizeMb + 0.4).toFixed(1));
+        runJob.diffAdd += 22;
+        runJob.currentTool = 'bash';
+        runJob.currentTarget = 'node --test test/jobs.test.mjs (pass)';
+        runJob.alert = '';
+        runJob.turnSeries.push({
+          turn: runJob.turns,
+          total: runJob.ctxUsed,
+          cached: runJob.ctxCached,
+          ttft: 1.2,
+          tps: 64.8,
+        });
+        runJob.timeline.push({ tool: 'bash', target: `node --test (turn ${runJob.turns})`, ms: 520, ok: true });
+        showToast(t('toastStepped'));
+        render();
+      });
+
+      document.getElementById('btn-reset').addEventListener('click', () => {
+        const lang = state.lang;
+        state = INITIAL_DATA();
+        state.lang = lang;
+        render();
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

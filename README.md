@@ -8,10 +8,14 @@ Magpie-synced Pi model manager side panel, clean-room read-only adversarial revi
 
 ## Features / 功能特性
 
-- **Magpie-Synced Model Roster Panel** / **Magpie 模型自动同步面板**
-  - Reads `~/.pi/agent/models.json` dynamically with stat-gated caching (never spawns `pi` on status reads) and live local gateway TCP health probing.
-  - Auto-syncs each model's context window, pricing (`免费` / per-token cost), and valid reasoning tiers (`supportedLevels`) from Magpie—refreshing automatically when switching back to Antigravity.
-  - Manage enabled models, default reviewer (`默认审查模型`), reasoning intensity (`推理强度`), role tags, and one-click connectivity checks directly in the auxiliary pane.
+- **Resumable Containerized External Workers (`worker`)** / **可续聊外部 Worker 运行时**
+  - Two flat runtime presets (`worker` and `clean-room`) with dynamic context compaction, `O_EXCL` per-job & per-cwd locks, `GIT_INDEX_FILE` tree-diff attribution, mechanical `--allow-write` whitelist checks, and supervisor-executed `--verify`.
+  - Host-side ephemeral localhost HTTP MCP bridge (`core/mcp-bridge.mjs`) so workers can access whitelisted web/GitHub MCPs without direct internet access or credential exposure.
+  - Explicit `<jobId>` multi-turn `resume` (with `SESSION_EXPIRED` protection), `stop`, `close` (hot-file reclamation), and CLI-triggered `gc` (24h TTL + 100 MB LRU cap).
+- **3-Tab Sidecar Telemetry Panel** / **三标签实时监控侧栏**
+  - **Workers**: Live telemetry cards (`Turns`, `Peak Ctx`, `Cache%`, `tok/s` / `TTFT`, `Cost`, retry/verification alerts), inline detail drawer (`Events`, `Diff`, `Info`), scoped `Stop` / `Close` controls, and zero-idle polling (`2s` ETag-gated only while workers are running).
+  - **Models & Runtimes**: Auto-synced Magpie catalog (`defaultReviewer` + `defaultWorker`, reasoning tiers, role tags, connectivity test) plus runtime preset summaries.
+  - **Usage**: Idempotent `usage-ledger.jsonl` aggregation across 7d / 30d windows.
 - **Clean-Room Read-Only Reviewer** / **洁净室只读对抗审查**
   - Invokes `pi` in isolated temporary agent directories (`/tmp/agy-pi-runs/`) with scrubbed environment variables, forced `NO_PROXY=127.0.0.1,localhost`, and read-only tools (`read,grep,find,ls`).
   - Automatic process-group cleanup (`SIGTERM` → `SIGKILL`) and temp directory teardown on exit or timeout.
@@ -104,8 +108,22 @@ node "$AGY_PI" exec \
   --json \
   "Fix the failing unit test in this directory."
 
-# 6. Update ~/.config/agy-pi/profiles.json from the CLI
+# 6. Dispatch, resume, verify, and reclaim a containerized Worker
+node "$AGY_PI" worker run \
+  --cwd ./my-repo \
+  --title "Fix parser edge case" \
+  --allow-write "src/parser.mjs" \
+  --verify "node --test test/parser.test.mjs" \
+  --json \
+  "Fix empty-input handling in src/parser.mjs and verify tests pass."
+
+node "$AGY_PI" worker resume <jobId> --json "Also cover null-byte input."
+node "$AGY_PI" worker diff <jobId>
+node "$AGY_PI" worker close <jobId>
+
+# 7. Update ~/.config/agy-pi/profiles.json from the CLI
 node "$AGY_PI" config set-default channel-a/model-pro
+node "$AGY_PI" config set-default-worker channel-b/model-worker
 node "$AGY_PI" config set-thinking channel-a/model-pro high
 node "$AGY_PI" config enable free/smoke-model
 ```
