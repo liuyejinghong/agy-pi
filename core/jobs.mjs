@@ -832,78 +832,117 @@ function computeEffectiveStatus(state, lockData) {
   return state.status || 'unknown';
 }
 
-export function listJobs({ includeClosed = true } = {}) {
+export function listJobs({
+  includeClosed = true,
+  ifNoneMatch = null,
+  ifStatTag = null,
+  idle = false,
+} = {}) {
   const jobsRoot = resolveJobsRoot();
   const jobs = [];
   const sigParts = [];
 
+  let entries = [];
   if (existsSync(jobsRoot)) {
-    let entries = [];
     try {
       entries = readdirSync(jobsRoot, { withFileTypes: true });
     } catch {
       entries = [];
     }
+  }
 
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !JOB_ID_RE.test(entry.name)) continue;
-      const jobDir = join(jobsRoot, entry.name);
-      const statePath = join(jobDir, 'state.json');
-      const metaPath = join(jobDir, 'meta.json');
-      const lockPath = join(jobDir, 'lock');
-
-      const state = readJsonSafe(statePath);
-      if (!state) continue;
-      const meta = readJsonSafe(metaPath, {});
-      const lockData = readJsonSafe(lockPath);
-      const effectiveStatus = computeEffectiveStatus(state, lockData);
-
-      if (!includeClosed && effectiveStatus === 'closed') continue;
-
-      let stateSig = '0';
-      try {
-        const st = statSync(statePath);
-        stateSig = `${st.mtimeMs}:${st.size}`;
-      } catch {
-        // ignore
-      }
-      sigParts.push(`${entry.name}:${effectiveStatus}:${stateSig}`);
-
-      const sessionPath = resolveSessionPath(jobDir);
-      let sessionBytes = 0;
-      let sessionExists = false;
-      try {
-        const st = statSync(sessionPath);
-        sessionExists = st.isFile() && st.size > 0;
-        sessionBytes = st.size;
-      } catch {
-        // no session
-      }
-
-      jobs.push({
-        jobId: entry.name,
-        title: state.title || meta.title || entry.name,
-        preset: state.preset || meta.preset || 'worker',
-        model: state.model || meta.model || null,
-        thinking: state.thinking || meta.thinking || null,
-        cwd: state.cwd || meta.cwd || null,
-        status: state.status,
-        effectiveStatus,
-        runSeq: state.runSeq || 1,
-        startedAt: state.startedAt || meta.createdAt || null,
-        updatedAt: state.updatedAt || state.startedAt || null,
-        finishedAt: state.finishedAt || null,
-        closedAt: state.closedAt || null,
-        sessionExists,
-        sessionBytes,
-        telemetry: state.telemetry || {},
-        alert: state.alert || null,
-        verification: state.verification || null,
-        diffSummary: state.diffSummary || null,
-        whitelistViolation: state.whitelistViolation || null,
-        lastError: state.lastError || null,
-      });
+  // Fast stat-only pre-scan so idle discovery polls cost ~0.1ms and zero JSON parses / ps forks
+  const statSigParts = [includeClosed ? 'all' : 'open'];
+  let hasAnyLock = false;
+  const dirNames = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !JOB_ID_RE.test(entry.name)) continue;
+    dirNames.push(entry.name);
+    const jobDir = join(jobsRoot, entry.name);
+    let stateSig = 'missing';
+    try {
+      const st = statSync(join(jobDir, 'state.json'));
+      stateSig = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      // no state yet
     }
+    let lockSig = '0';
+    try {
+      const lst = statSync(join(jobDir, 'lock'));
+      hasAnyLock = true;
+      lockSig = `${lst.mtimeMs}:${lst.size}`;
+    } catch {
+      // no lock
+    }
+    statSigParts.push(`${entry.name}:${stateSig}:${lockSig}`);
+  }
+  const statTag = createHash('sha1').update(statSigParts.sort().join('|')).digest('hex').slice(0, 16);
+
+  if (idle && !hasAnyLock && ifStatTag && ifStatTag === statTag) {
+    return {
+      unchanged: true,
+      etag: ifNoneMatch || null,
+      statTag,
+    };
+  }
+
+  for (const jobId of dirNames) {
+    const jobDir = join(jobsRoot, jobId);
+    const statePath = join(jobDir, 'state.json');
+    const metaPath = join(jobDir, 'meta.json');
+    const lockPath = join(jobDir, 'lock');
+
+    const state = readJsonSafe(statePath);
+    if (!state) continue;
+    const meta = readJsonSafe(metaPath, {});
+    const lockData = readJsonSafe(lockPath);
+    const effectiveStatus = computeEffectiveStatus(state, lockData);
+
+    if (!includeClosed && effectiveStatus === 'closed') continue;
+
+    let stateSig = '0';
+    try {
+      const st = statSync(statePath);
+      stateSig = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      // ignore
+    }
+    sigParts.push(`${jobId}:${effectiveStatus}:${stateSig}`);
+
+    const sessionPath = resolveSessionPath(jobDir);
+    let sessionBytes = 0;
+    let sessionExists = false;
+    try {
+      const st = statSync(sessionPath);
+      sessionExists = st.isFile() && st.size > 0;
+      sessionBytes = st.size;
+    } catch {
+      // no session
+    }
+
+    jobs.push({
+      jobId,
+      title: state.title || meta.title || jobId,
+      preset: state.preset || meta.preset || 'worker',
+      model: state.model || meta.model || null,
+      thinking: state.thinking || meta.thinking || null,
+      cwd: state.cwd || meta.cwd || null,
+      status: state.status,
+      effectiveStatus,
+      runSeq: state.runSeq || 1,
+      startedAt: state.startedAt || meta.createdAt || null,
+      updatedAt: state.updatedAt || state.startedAt || null,
+      finishedAt: state.finishedAt || null,
+      closedAt: state.closedAt || null,
+      sessionExists,
+      sessionBytes,
+      telemetry: state.telemetry || {},
+      alert: state.alert || null,
+      verification: state.verification || null,
+      diffSummary: state.diffSummary || null,
+      whitelistViolation: state.whitelistViolation || null,
+      lastError: state.lastError || null,
+    });
   }
 
   jobs.sort((a, b) => {
@@ -922,7 +961,14 @@ export function listJobs({ includeClosed = true } = {}) {
   };
 
   const etag = createHash('sha1').update(sigParts.sort().join('|')).digest('hex').slice(0, 16);
-  return { jobs, summary, etag };
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    return {
+      unchanged: true,
+      etag,
+      statTag,
+    };
+  }
+  return { unchanged: false, jobs, summary, etag, statTag };
 }
 
 export function readJobDetail(jobId, { tailEvents = 40 } = {}) {

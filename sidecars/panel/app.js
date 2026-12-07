@@ -103,6 +103,7 @@
     workers: [],
     workerSummary: { total: 0, running: 0, idle: 0, failed: 0, closed: 0 },
     workersEtag: null,
+    workersStatTag: null,
     showClosed: false,
     selectedJobId: null,
     selectedJobDetail: null,
@@ -139,7 +140,7 @@
     ui.lastSyncLabel = formatClock();
   }
 
-  // ---------- Zero-Idle Polling (non-overlapping, active-tab + running-workers only) ----------
+  // ---------- Two-Speed Visibility-Gated Polling (0 polling when hidden) ----------
   function clearPollTimer() {
     if (ui.pollTimer) {
       clearTimeout(ui.pollTimer);
@@ -149,13 +150,19 @@
 
   function scheduleNextPoll() {
     clearPollTimer();
-    const hasRunning = ui.workers.some((w) => w.effectiveStatus === 'running');
-    const visible = document.visibilityState === 'visible';
-    const onWorkersTab = ui.activeTab === 'workers';
-    if (!hasRunning || !visible || !onWorkersTab) {
+    if (document.visibilityState !== 'visible') {
       return;
     }
-    const backoffMs = Math.min(16000, 2000 * Math.pow(2, Math.min(3, ui.workersPollErrors)));
+    const hasRunning = ui.workers.some((w) => w.effectiveStatus === 'running');
+    const onWorkersTab = ui.activeTab === 'workers';
+    const baseMs = hasRunning
+      ? onWorkersTab
+        ? 2000
+        : 4000
+      : onWorkersTab
+        ? 2500
+        : 5000;
+    const backoffMs = Math.min(16000, baseMs * Math.pow(2, Math.min(3, ui.workersPollErrors)));
     ui.pollTimer = setTimeout(() => {
       ui.pollTimer = null;
       loadWorkers({ silent: true, checkEtag: true });
@@ -199,7 +206,16 @@
     const reqSeq = ++ui.workersReqSeq;
     ui.workersInFlight = true;
     try {
-      const url = ui.showClosed ? '/api/workers?all=1' : '/api/workers';
+      const params = new URLSearchParams();
+      if (ui.showClosed) params.set('all', '1');
+      if (checkEtag) {
+        if (ui.workersEtag) params.set('ifNoneMatch', ui.workersEtag);
+        if (ui.workersStatTag) params.set('ifStatTag', ui.workersStatTag);
+        const hasRunning = ui.workers.some((w) => w.effectiveStatus === 'running');
+        if (!hasRunning) params.set('idle', '1');
+      }
+      const qs = params.toString();
+      const url = qs ? `/api/workers?${qs}` : '/api/workers';
       const resp = await apiFetch(url, { method: 'GET' });
       const payload = await resp.json();
       if (reqSeq !== ui.workersReqSeq) return;
@@ -207,10 +223,16 @@
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
       ui.workersPollErrors = 0;
+      if (payload.unchanged) {
+        if (payload.statTag) ui.workersStatTag = payload.statTag;
+        if (payload.etag) ui.workersEtag = payload.etag;
+        return;
+      }
       const changed = !checkEtag || payload.etag !== ui.workersEtag;
       ui.workers = Array.isArray(payload.jobs) ? payload.jobs : [];
       ui.workerSummary = payload.summary || ui.workerSummary;
       ui.workersEtag = payload.etag || null;
+      ui.workersStatTag = payload.statTag || null;
 
       if (ui.selectedJobId && changed) {
         await loadWorkerDetail(ui.selectedJobId, { silent: true });
@@ -1008,9 +1030,9 @@
       const nextTab = btn.getAttribute('data-tab');
       if (!nextTab || nextTab === ui.activeTab) return;
       ui.activeTab = nextTab;
-      clearPollTimer();
       render();
-      if (nextTab === 'workers') loadWorkers({ silent: true });
+      if (nextTab === 'workers') loadWorkers({ silent: true, checkEtag: true });
+      else scheduleNextPoll();
       if (nextTab === 'usage') loadUsage({ silent: true });
       return;
     }
@@ -1187,9 +1209,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       loadState({ force: false, silent: true });
-      if (ui.activeTab === 'workers') {
-        loadWorkers({ silent: true, checkEtag: true });
-      }
+      loadWorkers({ silent: true, checkEtag: true });
     } else {
       clearPollTimer();
     }

@@ -277,4 +277,41 @@ describe('core/jobs.mjs', () => {
     assert.equal(usage.totals.runs, 1);
     assert.equal(usage.totals.cacheHitRate, 0.8);
   });
+
+  it('supports stat-gated fast path and detects newly added jobs immediately', () => {
+    const cfgDir = makeTempDir('agy-pi-jobs-stat-');
+    process.env.AGY_PI_CONFIG_DIR = cfgDir;
+
+    const first = listJobs({ includeClosed: false });
+    assert.equal(first.unchanged, false);
+    assert.equal(first.jobs.length, 0);
+    assert.ok(first.statTag);
+
+    // Idle poll with matching statTag returns unchanged without full scan
+    const same = listJobs({
+      includeClosed: false,
+      ifNoneMatch: first.etag,
+      ifStatTag: first.statTag,
+      idle: true,
+    });
+    assert.equal(same.unchanged, true);
+
+    // Newly started job appears -> statTag changes -> full list returned immediately
+    const newDir = resolveJobDir('w-new-worker-1');
+    writeJsonAtomic(join(newDir, 'state.json'), {
+      jobId: 'w-new-worker-1',
+      title: 'Fresh task',
+      status: 'idle',
+      updatedAt: new Date().toISOString(),
+    });
+    const discovered = listJobs({
+      includeClosed: false,
+      ifNoneMatch: first.etag,
+      ifStatTag: first.statTag,
+      idle: true,
+    });
+    assert.equal(discovered.unchanged, false);
+    assert.equal(discovered.jobs.length, 1);
+    assert.equal(discovered.jobs[0].jobId, 'w-new-worker-1');
+  });
 });

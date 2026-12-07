@@ -139,7 +139,19 @@ app.api(
   async (data) => {
     try {
       const includeClosed = data?.all === '1';
-      return { ok: true, ...listJobs({ includeClosed }) };
+      const ifNoneMatch =
+        typeof data?.ifNoneMatch === 'string' && data.ifNoneMatch.trim()
+          ? data.ifNoneMatch.trim()
+          : null;
+      const ifStatTag =
+        typeof data?.ifStatTag === 'string' && data.ifStatTag.trim()
+          ? data.ifStatTag.trim()
+          : null;
+      const idle = data?.idle === '1';
+      return {
+        ok: true,
+        ...listJobs({ includeClosed, ifNoneMatch, ifStatTag, idle }),
+      };
     } catch (err) {
       return {
         ok: false,
