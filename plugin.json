@@ -1,7 +1,7 @@
 {
   "name": "agy-pi",
   "displayName": "Agy Pi",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Magpie-synced Pi model manager & Worker telemetry side panel, resumable containerized external Worker runtime, clean-room adversarial reviewer, and closed-book benchmark runner for Antigravity.",
   "logo": "assets/logo.svg",
   "author": {

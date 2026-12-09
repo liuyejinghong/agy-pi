@@ -1,6 +1,6 @@
 # Agy Pi
 
-![Version](https://img.shields.io/badge/version-0.3.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
 
 Magpie-synced Pi model manager & Worker telemetry Sidecar panel, resumable containerized external Worker runtime, host-side localhost HTTP MCP bridge, clean-room read-only adversarial reviewer, and closed-book benchmark runner for **Google Antigravity** — with **zero external npm dependencies**.
 
@@ -60,9 +60,9 @@ Zero-CDN Sidecar UI in Antigravity's auxiliary pane (native light/dark theme syn
 
 ### 4. Clean-Room Reviewer (`review`), Sandboxed Exec (`exec`), Closed-Book Benchmark (`bench`)
 
-- **`review`** — read-only adversarial review with `read,grep,find,ls` in your workspace (`--cwd`, default: current dir). Isolated agent dir under `/tmp/agy-pi-runs/run-*`, `--no-session`, `--no-mcp`, `--no-skills`, `--no-extensions`, `--no-approve`, scrubbed env with proxy vars stripped. Attach files with `--at <file>...`; context files (e.g. `AGENTS.md`) are loaded unless `--no-context-files`. Defaults to `defaultReviewer` + its configured thinking level.
+- **`review`** — read-only adversarial review with `read,grep,find,ls` in your workspace (`--cwd`, default: current dir). Isolates Pi config/env under `/tmp/agy-pi-runs/run-*` with `--no-session`, `--no-mcp`, `--no-skills`, `--no-extensions`, `--no-approve`, and proxy vars stripped (default `sandbox=none`, so readable filesystem paths are not OS-sandboxed; use `exec --sandbox seatbelt` when OS-level isolation is needed). Enforces completion checks (unresolved `error` events, incomplete `stopReason`, or empty final replies return `ok: false` while preserving `partialText` and telemetry), emits single-copy `finalText` JSON (no duplicate `reply` field), and maps directly to [`review-standard`](https://github.com/liuyejinghong/review-standard) §9 accounting (`peakContextTokens`, `freshInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`). Defaults to `defaultReviewer` + its configured thinking level.
 - **`exec`** — runs `pi` **in-place** inside `--cwd` with an isolated copied `auth.json` / `models.json` (`0600`), `--tools <csv|none>` (default `read,bash,edit,write,grep,find,ls`), `--subagents off|self` (self-model `pi-subagents-lite`, token/cost rolled into telemetry), `--base-url` override, optional `--sandbox seatbelt`, and `--no-context-files` by default.
-- **`bench`** — closed-book matrix: copies `--task-dir` (excluding `.git` / `node_modules`) into an isolated workspace per model. `--bench-kind review` (read-only) or `edit` (temporary git repo, edit tools, clean `git diff` per model). `--models all-enabled` (default) or an explicit list, `--concurrency` (default `3`), `--no-context-files` by default. Always emit `--json` for judging.
+- **`bench`** — closed-book matrix: copies `--task-dir` (excluding `.git` / `node_modules`) into an isolated workspace per model. `--bench-kind review` (read-only) or `edit` (temporary git repo, edit tools, clean `git diff` per model; diff-capture errors fail that result with `EDIFFFAILED` rather than silently returning an empty diff). `--models all-enabled` (default) or an explicit list, `--concurrency` (default `3`), `--no-context-files` by default. JSON output includes `allOk` and `failedModels` so absent/failed models are never missed during judging.
 
 ---
 
@@ -150,20 +150,20 @@ When installed as an Antigravity plugin the CLI lives at `~/.gemini/config/plugi
 ```bash
 AGY_PI="$HOME/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs"
 
-# 1. Gateway health, Magpie catalog, active profile (no `pi` spawn)
+# 1. Clean-room read-only adversarial review (defaultReviewer, pass brief via stdin to avoid shared /tmp collisions)
+node "$AGY_PI" review --cwd ./my-repo --json <<'EOF'
+Find token-refresh race conditions in src/auth.ts. Cite file:line.
+EOF
+# Use a unique per-run file (e.g. mktemp) if archiving briefs; select non-default model explicitly when needed:
+node "$AGY_PI" review --cwd ./my-repo --model channel-a/model-pro --thinking high \
+  --at src/auth.ts --no-context-files --json "Audit error recovery paths."
+
+# 2. Diagnostics & non-default model lookup (only needed when picking another model or checking gateway health)
 node "$AGY_PI" status
 node "$AGY_PI" status --json
-
-# 2. Connectivity smoke test (auto-selects testModel: enabled free model → defaultReviewer)
 node "$AGY_PI" ping --json
-node "$AGY_PI" ping --model free/smoke-model --thinking low --timeout-sec 30 --json
 
-# 3. Clean-room read-only adversarial review (defaultReviewer, context files loaded)
-node "$AGY_PI" review --prompt-file /tmp/review-brief.md --json
-node "$AGY_PI" review --model channel-a/model-pro --thinking high \
-  --at src/auth.ts --no-context-files "Find token-refresh race conditions. Cite file:line."
-
-# 4. In-place exec with Seatbelt + self-subagents
+# 3. In-place exec with Seatbelt + self-subagents
 node "$AGY_PI" exec --cwd ./sandbox-workdir --model channel-a/model-pro \
   --subagents self --sandbox seatbelt --deny-root "$HOME" \
   --json "Fix the failing unit test in this directory."
@@ -227,12 +227,11 @@ node "$AGY_PI" config set-roles channel-a/model-pro reviewer,planner
 
 ---
 
-## Skills, Docs & License / 技能、文档与许可证
+## Skills & Docs / 技能与文档
 
-- [`skills/pi-review/SKILL.md`](skills/pi-review/SKILL.md) — when to use `review` / `bench`, the **4-part adversarial brief** (problem & constraints, plan & assumptions, files to inspect, anti-sycophancy challenge criteria), async invocation guidance.
+- [`skills/pi-review/SKILL.md`](skills/pi-review/SKILL.md) — daily stdin-first `review` usage, [`review-standard`](https://github.com/liuyejinghong/review-standard) code-review handoff & §9 JSON accounting, the **4-part adversarial brief**, `bench` `allOk`/`failedModels` judging checks, and async invocation guidance.
 - [`skills/pi-worker/SKILL.md`](skills/pi-worker/SKILL.md) — dispatch / resume / verify / reclaim discipline and the **4-part Worker brief** (goal, scope & write whitelist, verification command, stop & report conditions).
 - [`docs/design/worker-orchestrator-v2.md`](docs/design/worker-orchestrator-v2.md) — design rationale for the containerized Worker runtime and read-only telemetry panel (ADR-style decisions, in Chinese).
-- [`LICENSE`](LICENSE) — MIT.
 
 ---
 

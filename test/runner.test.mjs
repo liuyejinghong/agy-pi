@@ -46,6 +46,47 @@ if (prompt.includes('TRIGGER_HANG')) {
 } else if (prompt.includes('TRIGGER_FAIL') || model === 'channel-a/fail-model') {
   process.stderr.write('simulated provider failure\\n');
   process.exit(2);
+} else if (prompt.includes('TRIGGER_ERROR_EXIT0')) {
+  process.stdout.write(JSON.stringify({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      provider: 'magpie',
+      model,
+      thinkingLevel: thinking,
+      stopReason: 'toolUse',
+      content: [{ type: 'text', text: 'checking files...' }],
+      usage: { input: 500, cacheRead: 100, output: 20, cost: { total: 0.001 } },
+    },
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'error', message: 'upstream stream aborted' }) + '\\n');
+  process.exit(0);
+} else if (prompt.includes('TRIGGER_INTERMEDIATE_THEN_EMPTY')) {
+  process.stdout.write(JSON.stringify({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      provider: 'magpie',
+      model,
+      thinkingLevel: thinking,
+      stopReason: 'toolUse',
+      content: [{ type: 'text', text: 'Reading files...' }],
+      usage: { input: 400, cacheRead: 50, output: 15, cost: { total: 0.0008 } },
+    },
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      provider: 'magpie',
+      model,
+      thinkingLevel: thinking,
+      stopReason: 'stop',
+      content: [],
+      usage: { input: 300, cacheRead: 200, output: 0, cost: { total: 0.0005 } },
+    },
+  }) + '\\n');
+  process.exit(0);
 } else {
   const agentDir = process.env.PI_CODING_AGENT_DIR || '';
   const settingsPath = join(agentDir, 'settings.json');
@@ -160,6 +201,13 @@ if (prompt.includes('TRIGGER_HANG')) {
     settings,
     probe,
   };
+
+  if (prompt.includes('TRIGGER_BREAK_GIT_IN_EDIT')) {
+    const gitDir = join(process.cwd(), '.git');
+    if (existsSync(gitDir)) {
+      spawnSync('rm', ['-rf', gitDir]);
+    }
+  }
 
   const emitCacheWrite = prompt.includes('TRIGGER_CACHE_WRITE');
   const emitSubagents = prompt.includes('TRIGGER_SUBAGENT');
@@ -899,5 +947,119 @@ describe('core/runner.mjs', () => {
     assert.equal(meta.modelsBaseUrl, 'http://127.0.0.1:41234/v1');
     assert.equal(meta.args[meta.args.indexOf('--tools') + 1], 'read,grep');
     assert.ok(meta.args.includes('--no-context-files'));
+  });
+
+  it('fails review when pi emits an error event and exits 0, preserving telemetry', async () => {
+    const tmpRoot = join(rootDir, 'runs-error-exit0');
+    await assert.rejects(
+      () =>
+        runPiTask({
+          mode: 'review',
+          modelId: 'channel-a/model-pro',
+          prompt: 'TRIGGER_ERROR_EXIT0',
+          cwd: rootDir,
+          tmpRoot,
+        }),
+      (err) => {
+        assert.equal(err.code, 'EPIFAILED');
+        assert.match(err.message, /upstream stream aborted/);
+        assert.equal(err.result.ok, false);
+        assert.equal(err.result.freshInputTokens, 500);
+        assert.equal(err.result.cacheReadTokens, 100);
+        return true;
+      }
+    );
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('fails review when intermediate text is followed by empty final turn', async () => {
+    const tmpRoot = join(rootDir, 'runs-empty-final');
+    await assert.rejects(
+      () =>
+        runPiTask({
+          mode: 'review',
+          modelId: 'channel-a/model-pro',
+          prompt: 'TRIGGER_INTERMEDIATE_THEN_EMPTY',
+          cwd: rootDir,
+          tmpRoot,
+        }),
+      (err) => {
+        assert.equal(err.code, 'EPIFAILED');
+        assert.match(err.message, /empty final assistant response/);
+        assert.equal(err.result.ok, false);
+        assert.equal(err.result.finalText, '');
+        assert.equal(err.result.partialText, 'Reading files...');
+        assert.equal(err.result.turns, 2);
+        return true;
+      }
+    );
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  });
+
+  it('omits redundant reply field from runner JSON results', async () => {
+    const tmpRoot = join(rootDir, 'runs-no-reply');
+    const res = await runPiTask({
+      mode: 'review',
+      modelId: 'channel-a/model-pro',
+      prompt: 'Check reply omission',
+      cwd: rootDir,
+      tmpRoot,
+    });
+    assert.equal(res.ok, true);
+    assert.ok(res.finalText.length > 0);
+    assert.equal('reply' in res, false);
+  });
+
+  it('fails edit bench result when git diff capture fails instead of returning empty diff', async () => {
+    const taskDir = join(rootDir, 'bench-broken-git');
+    mkdirSync(taskDir, { recursive: true });
+    writeFileSync(join(taskDir, 'index.js'), 'export const x = 1;\n');
+    const tmpRoot = join(rootDir, 'runs-broken-git');
+
+    const results = await runBenchMatrix({
+      taskDir,
+      benchKind: 'edit',
+      modelIds: ['channel-a/model-pro'],
+      prompt: 'TRIGGER_BREAK_GIT_IN_EDIT',
+      tmpRoot,
+    });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].ok, false);
+    assert.match(results[0].error, /failed to capture bench git diff/i);
+    assert.equal(results[0].diff, undefined);
+  });
+
+  it('reports allOk=false and failedModels in agy-pi bench --json on partial matrix failure', () => {
+    const taskDir = join(rootDir, 'cli-bench-partial');
+    mkdirSync(taskDir, { recursive: true });
+    writeFileSync(join(taskDir, 'a.txt'), 'hello\n');
+
+    const proc = spawnSync(
+      process.execPath,
+      [
+        CLI_BIN,
+        'bench',
+        '--task-dir',
+        taskDir,
+        '--bench-kind',
+        'review',
+        '--models',
+        'channel-a/model-pro,channel-a/fail-model',
+        '--json',
+        'Review this task',
+      ],
+      {
+        env: { ...process.env },
+        encoding: 'utf8',
+      }
+    );
+
+    assert.equal(proc.status, 0, proc.stderr || proc.stdout);
+    const out = JSON.parse(proc.stdout);
+    assert.equal(out.ok, true);
+    assert.equal(out.allOk, false);
+    assert.equal(out.failedModels.length, 1);
+    assert.equal(out.failedModels[0].model, 'channel-a/fail-model');
+    assert.match(out.failedModels[0].error, /simulated provider failure/);
   });
 });

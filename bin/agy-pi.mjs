@@ -251,7 +251,7 @@ async function cmdReview(argv) {
   } else {
     process.stdout.write(`${result.finalText}\n`);
     process.stderr.write(
-      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} freshIn=${result.freshInputTokens} cacheRead=${result.cacheReadTokens} compactions=${result.compactions} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
     );
   }
   return 0;
@@ -312,7 +312,7 @@ async function cmdExec(argv) {
   } else {
     process.stdout.write(`${result.finalText}\n`);
     process.stderr.write(
-      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} freshIn=${result.freshInputTokens} cacheRead=${result.cacheReadTokens} compactions=${result.compactions} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
     );
   }
   return 0;
@@ -370,8 +370,25 @@ async function cmdBench(argv) {
     timeoutSec,
   });
 
+  const failedModels = results
+    .filter((r) => !r.ok)
+    .map((r) => ({ model: r.requestedModel, error: r.error || 'unknown error' }));
+
   if (opts.json) {
-    process.stdout.write(JSON.stringify({ ok: results.some((r) => r.ok), taskDir, benchKind, results }, null, 2) + '\n');
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ok: results.some((r) => r.ok),
+          allOk: failedModels.length === 0,
+          failedModels,
+          taskDir,
+          benchKind,
+          results,
+        },
+        null,
+        2
+      ) + '\n'
+    );
   } else {
     for (const r of results) {
       const header = r.ok
@@ -385,6 +402,11 @@ async function cmdBench(argv) {
         process.stdout.write(`--- diff ---\n${r.diff}\n`);
       }
       process.stdout.write('\n');
+    }
+    if (failedModels.length > 0) {
+      process.stderr.write(
+        `[agy-pi] WARNING: failed/absent bench models (${failedModels.length}/${results.length}): ${failedModels.map((f) => `${f.model} (${f.error})`).join('; ')}\n`
+      );
     }
   }
 

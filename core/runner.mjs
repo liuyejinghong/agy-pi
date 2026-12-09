@@ -227,12 +227,8 @@ function initBenchGitRepo(workspaceDir) {
 }
 
 function captureBenchGitDiff(workspaceDir) {
-  try {
-    runGit(workspaceDir, ['add', '-N', '.']);
-    return runGit(workspaceDir, ['diff']);
-  } catch {
-    return '';
-  }
+  runGit(workspaceDir, ['add', '-N', '.']);
+  return runGit(workspaceDir, ['diff']);
 }
 
 export function extractTextFromContent(content) {
@@ -938,8 +934,11 @@ export async function runPiTask({
     let costUsd = 0;
     let subagentRuns = 0;
     let finalText = '';
+    let lastAssistantText = '';
+    let lastNonEmptyText = '';
     let seenAssistantMessageEnd = false;
     let eventError = null;
+    let unresolvedError = false;
     const stderrChunks = [];
 
     const recordAssistantMessage = (msg) => {
@@ -956,12 +955,18 @@ export async function runPiTask({
       if (typeof msg.stopReason === 'string' && msg.stopReason) {
         stopReason = msg.stopReason;
       }
+      const text = extractTextFromContent(msg.content).trim();
+      lastAssistantText = text;
+      if (text) {
+        lastNonEmptyText = text;
+      }
       if (typeof msg.errorMessage === 'string' && msg.errorMessage) {
         eventError = msg.errorMessage;
-      }
-      const text = extractTextFromContent(msg.content);
-      if (text) {
-        finalText = text;
+        unresolvedError = true;
+      } else if (msg.stopReason === 'error') {
+        unresolvedError = true;
+      } else if (text && (!msg.stopReason || msg.stopReason === 'stop' || msg.stopReason === 'end_turn')) {
+        unresolvedError = false;
       }
       const usage = msg.usage;
       if (usage && typeof usage === 'object') {
@@ -1054,19 +1059,21 @@ export async function runPiTask({
         event.type === 'auto_compaction_end'
       ) {
         compactions += 1;
-      } else if (event.type === 'agent_end' && Array.isArray(event.messages) && !finalText) {
+      } else if (event.type === 'agent_end' && Array.isArray(event.messages) && !seenAssistantMessageEnd) {
         for (let i = event.messages.length - 1; i >= 0; i -= 1) {
           const msg = event.messages[i];
           if (msg && msg.role === 'assistant') {
-            const text = extractTextFromContent(msg.content);
+            const text = extractTextFromContent(msg.content).trim();
+            lastAssistantText = text;
             if (text) {
-              finalText = text;
-              break;
+              lastNonEmptyText = text;
             }
+            break;
           }
         }
       } else if (event.type === 'error') {
         eventError = event.message || event.error || JSON.stringify(event);
+        unresolvedError = true;
       }
     });
 
@@ -1093,17 +1100,41 @@ export async function runPiTask({
       throw spawnError;
     }
 
+    finalText = lastAssistantText;
+
     let diff;
+    let diffError = null;
     if (mode === 'bench' && benchKind === 'edit' && workspaceDir) {
-      diff = captureBenchGitDiff(workspaceDir);
+      try {
+        diff = captureBenchGitDiff(workspaceDir);
+      } catch (err) {
+        diffError = err instanceof Error ? err.message : String(err);
+      }
     }
 
     const durationMs = Math.max(0, Math.round(performance.now() - startTime));
     const roundedCostUsd = Number(costUsd.toFixed(6));
     const stderrText = stderrChunks.join('').trim();
+    const requiresFinalText =
+      mode === 'review' || mode === 'ping' || (mode === 'bench' && benchKind === 'review');
+    const badStopReason =
+      stopReason && stopReason !== 'stop' && stopReason !== 'end_turn' ? stopReason : null;
+
+    let failureDetail = null;
+    if (exitCode !== 0 || stopReason === 'error') {
+      failureDetail = eventError || stderrText || `exit code ${exitCode} (signal: ${signalCode || 'none'})`;
+    } else if (unresolvedError) {
+      failureDetail = eventError || 'pi emitted an error event before completing';
+    } else if (requiresFinalText && badStopReason) {
+      failureDetail = `incomplete stopReason: ${badStopReason}`;
+    } else if (requiresFinalText && !finalText) {
+      failureDetail = 'empty final assistant response';
+    } else if (diffError) {
+      failureDetail = `failed to capture bench git diff: ${diffError}`;
+    }
 
     const baseResult = {
-      ok: !timedOut && !abortedBySignal && exitCode === 0 && stopReason !== 'error',
+      ok: !timedOut && !abortedBySignal && !failureDetail,
       mode,
       requestedModel: resolvedModel,
       requestedThinking: resolvedThinking,
@@ -1125,8 +1156,8 @@ export async function runPiTask({
       costUsd: roundedCostUsd,
       durationMs,
       finalText,
-      reply: finalText,
-      ...(mode === 'bench' && benchKind === 'edit' ? { diff } : {}),
+      ...(!finalText && lastNonEmptyText ? { partialText: lastNonEmptyText } : {}),
+      ...(mode === 'bench' && benchKind === 'edit' && diff !== undefined ? { diff } : {}),
     };
 
     if (timedOut) {
@@ -1143,10 +1174,9 @@ export async function runPiTask({
       throw err;
     }
 
-    if (exitCode !== 0 || stopReason === 'error') {
-      const detail = eventError || stderrText || `exit code ${exitCode} (signal: ${signalCode || 'none'})`;
-      const err = new Error(`pi task failed (${resolvedModel}): ${detail}`);
-      err.code = 'EPIFAILED';
+    if (failureDetail) {
+      const err = new Error(`pi task failed (${resolvedModel}): ${failureDetail}`);
+      err.code = diffError ? 'EDIFFFAILED' : 'EPIFAILED';
       err.exitCode = exitCode;
       err.result = baseResult;
       throw err;

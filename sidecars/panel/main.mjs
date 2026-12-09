@@ -121,7 +121,7 @@ app.api(
         thinking: res?.actualThinking || res?.requestedThinking || null,
         durationMs: res?.durationMs ?? null,
         costUsd: res?.costUsd ?? 0,
-        reply: res?.reply ?? res?.text ?? '',
+        reply: res?.finalText ?? res?.reply ?? res?.text ?? '',
       };
     } catch (err) {
       return {
