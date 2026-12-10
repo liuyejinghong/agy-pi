@@ -60,7 +60,8 @@ app.api(
   '/api/state',
   async (data) => {
     try {
-      const state = await getFullState({ force: data?.force === '1' });
+      const force = data?.force === '1';
+      const state = await getFullState({ force, refreshOpenCode: force });
       return {
         ...state,
         presets: getPresetSummaries(),
@@ -102,8 +103,11 @@ app.api(
     try {
       const modelId =
         typeof data?.modelId === 'string' && data.modelId.trim() ? data.modelId.trim() : undefined;
+      const harness =
+        typeof data?.harness === 'string' && data.harness.trim() ? data.harness.trim() : undefined;
       const res = await runPiTask({
         mode: 'ping',
+        harness,
         modelId,
         timeoutSec: 45,
       });
@@ -111,12 +115,14 @@ app.api(
         return {
           ok: false,
           error: res.error || 'Connection test failed',
+          harness: res.harness || harness || null,
           model: res.model || modelId || null,
           durationMs: res.durationMs ?? null,
         };
       }
       return {
         ok: true,
+        harness: res?.harness || harness || null,
         model: res?.model || modelId || null,
         thinking: res?.actualThinking || res?.requestedThinking || null,
         durationMs: res?.durationMs ?? null,

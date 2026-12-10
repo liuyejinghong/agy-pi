@@ -14,7 +14,12 @@ import { delimiter, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import readline from 'node:readline';
 
-import { getCatalogSnapshot, resolvePiAgentDir } from './catalog.mjs';
+import {
+  getCatalogSnapshot,
+  readPiAuthTypes,
+  resolveModelSelection,
+  resolvePiAgentDir,
+} from './catalog.mjs';
 import {
   acquireCwdLock,
   acquireJobLock,
@@ -32,19 +37,29 @@ import {
   redactObject,
   redactText,
   resolveJobDir,
+  resolveOpenCodeDbPath,
   resolveRuntimeDir,
   resolveSessionPath,
   runVerificationCommand,
   writeJsonAtomic,
 } from './jobs.mjs';
 import { discoverHostMcpServers, startMcpBridge } from './mcp-bridge.mjs';
+import {
+  buildOpenCodeEnv,
+  buildOpenCodeRunArgs,
+  buildOpenCodeRuntimeConfig,
+  parseOpenCodeEvent,
+  resolveOpenCodeConfigDir,
+  resolveOpenCodeDataDir,
+} from './opencode.mjs';
 import { computeCompactionSettings, getPreset, resolveSkillPaths } from './presets.mjs';
 import {
   buildScrubbedEnv,
   buildSeatbeltProfile,
-  copySanitizedAuth,
   extractCostUsd,
   extractTextFromContent,
+  mountPiAuth,
+  removeEphemeralFile,
   resolveExecutableOnPath,
   safeRealpath,
   SEATBELT_BIN,
@@ -110,6 +125,7 @@ export async function runWorkerTask({
   jobId,
   title,
   preset = 'worker',
+  harness,
   modelId,
   thinking,
   prompt,
@@ -137,9 +153,6 @@ export async function runWorkerTask({
   }
 
   const snapshot = getCatalogSnapshot({ force: true });
-  if (!snapshot.pi.installed || !snapshot.pi.binary) {
-    throw new Error('pi binary not found. Install pi or set AGY_PI_BIN.');
-  }
 
   let resolvedJobId;
   let jobDir;
@@ -185,8 +198,15 @@ export async function runWorkerTask({
   let finalStateCommitted = false;
   let currentState = null;
   let presetDef = null;
+  let targetHarness = 'pi';
+  let targetProvider = 'magpie';
+  let rawModelId = null;
+  let isLocalTarget = true;
+  let targetAuthType = 'api_key';
   let resolvedModel = null;
   let resolvedThinking = null;
+  let opencodeSessionId = null;
+  let opencodeSessionPersisted = false;
 
   let runTurns = 0;
   let runFreshInput = 0;
@@ -243,6 +263,8 @@ export async function runWorkerTask({
     let frozenMeta = null;
     let prevState = null;
     let sessionPath = join(runtimeDir, 'session.jsonl');
+    const ocDbPath = resolveOpenCodeDbPath(jobDir);
+    const ocConfigPath = join(runtimeDir, 'opencode.json');
 
     if (action === 'resume') {
       frozenMeta = readJsonSafe(metaPath);
@@ -252,13 +274,25 @@ export async function runWorkerTask({
         err.code = 'ENOENT';
         throw err;
       }
-      sessionPath = resolveSessionPath(jobDir);
+      targetHarness = frozenMeta.harness || prevState.harness || 'pi';
       let sessionValid = false;
-      try {
-        const st = statSync(sessionPath);
-        sessionValid = st.isFile() && st.size > 0;
-      } catch {
-        sessionValid = false;
+      if (targetHarness === 'opencode') {
+        opencodeSessionId = frozenMeta.opencodeSessionId || prevState.opencodeSessionId || null;
+        opencodeSessionPersisted = Boolean(opencodeSessionId);
+        try {
+          const st = statSync(ocDbPath);
+          sessionValid = st.isFile() && st.size > 0 && Boolean(opencodeSessionId);
+        } catch {
+          sessionValid = false;
+        }
+      } else {
+        sessionPath = resolveSessionPath(jobDir);
+        try {
+          const st = statSync(sessionPath);
+          sessionValid = st.isFile() && st.size > 0;
+        } catch {
+          sessionValid = false;
+        }
       }
       if (!sessionValid || prevState.status === 'closed' || prevState.sessionExpired) {
         const err = new Error(
@@ -335,19 +369,62 @@ export async function runWorkerTask({
           ? frozenMeta.maxTurns
           : presetDef.defaultMaxTurns;
 
-    resolvedModel =
-      action === 'resume'
-        ? frozenMeta.model
-        : modelId ||
-          snapshot.defaultWorker ||
-          snapshot.defaultReviewer ||
-          snapshot.models.find((m) => m.enabled)?.id ||
-          null;
-    if (!resolvedModel) {
-      throw new Error('No enabled model available for worker. Enable a model or pass --model.');
+    const sourceAgentDir = resolvePiAgentDir();
+    let catalogModel = null;
+    if (action === 'resume') {
+      targetHarness = frozenMeta.harness || prevState.harness || 'pi';
+      resolvedModel = frozenMeta.model;
+      catalogModel = snapshot.models.find((m) => m.id === resolvedModel) || null;
+      if (frozenMeta.provider && frozenMeta.rawModelId) {
+        targetProvider = frozenMeta.provider;
+        rawModelId = frozenMeta.rawModelId;
+        isLocalTarget =
+          typeof frozenMeta.isLocal === 'boolean'
+            ? frozenMeta.isLocal
+            : catalogModel
+              ? Boolean(catalogModel.isLocal)
+              : targetProvider === 'magpie';
+        targetAuthType = frozenMeta.authType || catalogModel?.authType || 'api_key';
+      } else {
+        const sel = resolveModelSelection(snapshot, {
+          modelId: resolvedModel,
+          harness: targetHarness,
+          mode: 'worker',
+          piAgentDir: sourceAgentDir,
+        });
+        targetHarness = sel.harness;
+        targetProvider = sel.provider;
+        rawModelId = sel.rawModelId;
+        isLocalTarget = sel.isLocal;
+        targetAuthType = sel.authType;
+        catalogModel = sel.catalogModel;
+      }
+    } else {
+      const sel = resolveModelSelection(snapshot, {
+        modelId,
+        harness,
+        mode: 'worker',
+        piAgentDir: sourceAgentDir,
+      });
+      targetHarness = sel.harness;
+      targetProvider = sel.provider;
+      rawModelId = sel.rawModelId;
+      isLocalTarget = sel.isLocal;
+      targetAuthType = sel.authType;
+      resolvedModel = sel.id;
+      catalogModel = sel.catalogModel;
     }
 
-    const catalogModel = snapshot.models.find((m) => m.id === resolvedModel) || null;
+    if (targetHarness === 'opencode') {
+      if (!snapshot.opencode?.installed || !snapshot.opencode?.binary) {
+        throw new Error('opencode binary not found. Install opencode or set AGY_OPENCODE_BIN.');
+      }
+    } else {
+      if (!snapshot.pi.installed || !snapshot.pi.binary) {
+        throw new Error('pi binary not found. Install pi or set AGY_PI_BIN.');
+      }
+    }
+
     const requestedThinking = action === 'resume' ? frozenMeta.thinking : thinking;
     if (requestedThinking !== undefined && requestedThinking !== null && requestedThinking !== '') {
       if (
@@ -364,9 +441,8 @@ export async function runWorkerTask({
       resolvedThinking = catalogModel.effectiveThinking;
     }
 
-    const sourceAgentDir = resolvePiAgentDir();
     let subagentsEntryPath = null;
-    if (effectiveSubagents === 'self') {
+    if (targetHarness === 'pi' && effectiveSubagents === 'self') {
       subagentsEntryPath = join(
         sourceAgentDir,
         'npm',
@@ -414,6 +490,11 @@ export async function runWorkerTask({
       const meta = {
         jobId: resolvedJobId,
         title: effectiveTitle,
+        harness: targetHarness,
+        provider: targetProvider,
+        rawModelId,
+        isLocal: isLocalTarget,
+        authType: targetAuthType,
         preset: presetDef.id,
         model: resolvedModel,
         thinking: resolvedThinking,
@@ -433,34 +514,7 @@ export async function runWorkerTask({
         createdAt: runStartIso,
       };
       writeJsonAtomic(metaPath, meta);
-    }
-
-    copySanitizedAuth(sourceAgentDir, agentDir);
-    const modelsSrc = join(sourceAgentDir, 'models.json');
-    const modelsDst = join(agentDir, 'models.json');
-    if (existsSync(modelsSrc)) {
-      cpSync(modelsSrc, modelsDst, { dereference: true });
-      chmodSync(modelsDst, 0o600);
-    }
-
-    if (effectiveBaseUrl) {
-      if (!existsSync(modelsDst)) {
-        throw new Error(`Cannot rewrite baseUrl: models.json not found in ${sourceAgentDir}`);
-      }
-      const modelsJson = JSON.parse(readFileSync(modelsDst, 'utf8'));
-      if (!modelsJson?.providers?.magpie || typeof modelsJson.providers.magpie !== 'object') {
-        throw new Error('Cannot rewrite baseUrl: providers.magpie not found in models.json');
-      }
-      modelsJson.providers.magpie.baseUrl = effectiveBaseUrl;
-      if (Array.isArray(modelsJson.providers.magpie.models)) {
-        for (const m of modelsJson.providers.magpie.models) {
-          if (m && typeof m === 'object' && Object.prototype.hasOwnProperty.call(m, 'baseUrl')) {
-            m.baseUrl = effectiveBaseUrl;
-          }
-        }
-      }
-      writeFileSync(modelsDst, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
-      chmodSync(modelsDst, 0o600);
+      frozenMeta = meta;
     }
 
     if (presetDef.allowWeb && effectiveWeb !== 'off') {
@@ -470,108 +524,7 @@ export async function runWorkerTask({
       });
       if (discovered.length > 0) {
         bridge = await startMcpBridge({ servers: discovered });
-        writeFileSync(
-          join(agentDir, 'mcp.json'),
-          JSON.stringify(bridge.mcpConfig, null, 2) + '\n',
-          { mode: 0o600 }
-        );
-        chmodSync(join(agentDir, 'mcp.json'), 0o600);
       }
-    }
-
-    if (effectiveSubagents === 'self') {
-      writeFileSync(
-        join(agentDir, 'subagents-lite.json'),
-        JSON.stringify(
-          {
-            agent: {
-              default: null,
-              includeContextFiles: false,
-              loadExtensionsImplicitly: false,
-              loadSkillsImplicitly: false,
-            },
-            concurrency: { default: 2 },
-          },
-          null,
-          2
-        ) + '\n',
-        { mode: 0o600 }
-      );
-    }
-
-    const cliTools = [...presetDef.tools];
-    if (bridge) {
-      cliTools.push('mcp__*');
-      if (bridge.deferredServerNames.length > 0 && !cliTools.includes('tool_search')) {
-        cliTools.push('tool_search');
-      }
-    }
-    if (effectiveSubagents === 'self') {
-      for (const extTool of SUBAGENT_EXTENSION_TOOLS) {
-        if (!cliTools.includes(extTool)) cliTools.push(extTool);
-      }
-    }
-
-    const thinkingBudgets =
-      resolvedThinking === 'xhigh' || resolvedThinking === 'max'
-        ? (() => {
-            const targetBudget = resolvedThinking === 'max' ? 65536 : 32768;
-            const maxOut = catalogModel?.maxTokens;
-            const safeBudget =
-              typeof maxOut === 'number' && maxOut > 4096
-                ? Math.max(16384, Math.min(targetBudget, maxOut - 4096))
-                : targetBudget;
-            return { high: safeBudget };
-          })()
-        : null;
-
-    const settings = {
-      enableInstallTelemetry: false,
-      defaultProvider: 'magpie',
-      defaultModel: resolvedModel,
-      ...(resolvedThinking ? { defaultThinkingLevel: resolvedThinking } : {}),
-      ...(thinkingBudgets ? { thinkingBudgets } : {}),
-      defaultProjectTrust: 'never',
-      quietStartup: true,
-      images: { blockImages: !allowImages },
-      defaultTools: cliTools,
-      compaction: computeCompactionSettings(catalogModel),
-    };
-    writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', {
-      mode: 0o600,
-    });
-
-    const scrubbedEnv = buildScrubbedEnv(agentDir, {
-      stripProxy: effectiveSandbox === 'seatbelt' || !presetDef.allowWeb || effectiveWeb === 'off',
-    });
-    const python3Path = resolveExecutableOnPath(
-      'python3',
-      scrubbedEnv.PATH || process.env.PATH || ''
-    );
-    if (python3Path) {
-      const binDir = join(runtimeDir, 'bin');
-      mkdirSync(binDir, { recursive: true, mode: 0o700 });
-      const pyLink = join(binDir, 'python');
-      try {
-        rmSync(pyLink, { force: true });
-      } catch {
-        // ignore
-      }
-      symlinkSync(python3Path, pyLink);
-      scrubbedEnv.PATH = scrubbedEnv.PATH ? `${binDir}${delimiter}${scrubbedEnv.PATH}` : binDir;
-    }
-
-    const extensionArgs = ['--no-extensions'];
-    if (bridge) {
-      extensionArgs.push('-e', 'builtin:mcp', '-e', 'builtin:tool-search');
-    }
-    if (effectiveSubagents === 'self') {
-      extensionArgs.push('-e', subagentsEntryPath);
-    }
-
-    const skillArgs = ['--no-skills'];
-    for (const sp of resolvedSkillPaths) {
-      skillArgs.push('--skill', sp);
     }
 
     const systemAppendix = buildSystemPromptAppendix({
@@ -581,60 +534,344 @@ export async function runWorkerTask({
       resolvedSkills: resolvedSkillPaths,
     });
 
-    const args = [
-      '-p',
-      '--mode',
-      'json',
-      '--session',
-      sessionPath,
-      '--provider',
-      'magpie',
-      '--model',
-      resolvedModel,
-      ...(resolvedThinking ? ['--thinking', resolvedThinking] : []),
-      ...(cliTools.length > 0 ? ['--tools', cliTools.join(',')] : ['--no-tools']),
-      ...extensionArgs,
-      ...(bridge ? [] : ['--no-mcp']),
-      ...skillArgs,
-      '--no-prompt-templates',
-      '--no-themes',
-      '--no-approve',
-      ...(!presetDef.allowContextFiles ? ['--no-context-files'] : []),
-      ...(systemAppendix ? ['--append-system-prompt', systemAppendix] : []),
-      '--',
-      prompt.trim(),
-    ];
+    const shouldStripProxy =
+      isLocalTarget &&
+      (effectiveSandbox === 'seatbelt' || !presetDef.allowWeb || effectiveWeb === 'off');
 
-    let spawnCmd = snapshot.pi.binary;
-    let spawnArgs = args;
-    if (effectiveSandbox === 'seatbelt') {
-      const runHomeDir = join(runtimeDir, 'home');
-      const runTmpDir = join(runtimeDir, 'tmp');
-      mkdirSync(runHomeDir, { recursive: true, mode: 0o700 });
-      mkdirSync(runTmpDir, { recursive: true, mode: 0o700 });
-      scrubbedEnv.HOME = safeRealpath(runHomeDir);
-      scrubbedEnv.TMPDIR = safeRealpath(runTmpDir);
+    let spawnCmd = null;
+    let spawnArgs = [];
+    let spawnEnv = null;
 
-      const gatewayPort = resolvePortFromBaseUrl(effectiveBaseUrl, snapshot.gatewayPort);
-      const allowedLocalPorts = [gatewayPort, ...(bridge ? [bridge.port] : [])];
-      // Grant Seatbelt rw ONLY to runtimeDir (not jobDir), protecting meta.json/state.json/lock
-      const profileText = buildSeatbeltProfile({
-        denyRoots: effectiveDenyRoots,
-        allowReadFiles: effectiveAllowReadFiles,
-        extraRwSubpaths: [runtimeDir],
-        allowedLocalPorts,
-        strictSockets: true,
-        execCwd: effectiveCwd,
-        runDir: runtimeDir,
-        piBinary: snapshot.pi.binary,
-        sourceAgentDir,
-        nodeExecPath: process.execPath,
+    if (targetHarness === 'opencode') {
+      const ocAgentName = presetDef.id === 'clean-room' ? 'agy-clean' : 'agy-worker';
+      const ocConfig = buildOpenCodeRuntimeConfig({
+        agentName: ocAgentName,
+        systemPrompt: systemAppendix,
+        tools: presetDef.tools,
+        noTools: presetDef.tools.length === 0,
         subagents: effectiveSubagents,
+        bridge,
+        allowWeb: presetDef.allowWeb,
+        webMode: effectiveWeb,
+        resolvedSkillPaths,
+        provider: targetProvider,
+        baseUrl: effectiveBaseUrl,
       });
-      const profilePath = join(jobDir, 'seatbelt.sb');
-      writeFileSync(profilePath, profileText, { mode: 0o600 });
-      spawnCmd = SEATBELT_BIN;
-      spawnArgs = ['-f', profilePath, snapshot.pi.binary, ...args];
+      writeFileSync(ocConfigPath, JSON.stringify(ocConfig, null, 2) + '\n', { mode: 0o600 });
+      chmodSync(ocConfigPath, 0o600);
+
+      const baseEnv = buildScrubbedEnv(null, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        baseEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runtimeDir, 'bin');
+        mkdirSync(binDir, { recursive: true, mode: 0o700 });
+        const pyLink = join(binDir, 'python');
+        try {
+          rmSync(pyLink, { force: true });
+        } catch {
+          // ignore
+        }
+        symlinkSync(python3Path, pyLink);
+        baseEnv.PATH = baseEnv.PATH ? `${binDir}${delimiter}${baseEnv.PATH}` : binDir;
+      }
+
+      spawnEnv = buildOpenCodeEnv({
+        baseEnv,
+        dbPath: ocDbPath,
+        configPath: ocConfigPath,
+        provider: targetProvider,
+        allowContextFiles: presetDef.allowContextFiles,
+        sandbox: effectiveSandbox,
+        runtimeDir,
+      });
+
+      const ocArgs = buildOpenCodeRunArgs({
+        provider: targetProvider,
+        rawModelId,
+        thinking: resolvedThinking,
+        agentName: ocAgentName,
+        sessionId: action === 'resume' ? opencodeSessionId : null,
+        title: action === 'run' ? effectiveTitle : null,
+        prompt: prompt.trim(),
+      });
+
+      spawnCmd = snapshot.opencode.binary;
+      spawnArgs = ocArgs;
+
+      if (effectiveSandbox === 'seatbelt') {
+        const runHomeDir = join(runtimeDir, 'home');
+        const runTmpDir = join(runtimeDir, 'tmp');
+        mkdirSync(runHomeDir, { recursive: true, mode: 0o700 });
+        mkdirSync(runTmpDir, { recursive: true, mode: 0o700 });
+        spawnEnv.HOME = safeRealpath(runHomeDir);
+        spawnEnv.TMPDIR = safeRealpath(runTmpDir);
+
+        const ocAllowRead = [...effectiveAllowReadFiles];
+        const hostOcCfg = join(resolveOpenCodeConfigDir(), 'opencode.json');
+        const hostOcAuth = join(resolveOpenCodeDataDir(), 'auth.json');
+        if (existsSync(hostOcCfg)) ocAllowRead.push(hostOcCfg);
+        if (existsSync(hostOcAuth)) ocAllowRead.push(hostOcAuth);
+
+        const gatewayPort = resolvePortFromBaseUrl(effectiveBaseUrl, snapshot.gatewayPort);
+        const allowedLocalPorts = [gatewayPort, ...(bridge ? [bridge.port] : [])];
+        const profileText = buildSeatbeltProfile({
+          harness: 'opencode',
+          denyRoots: effectiveDenyRoots,
+          allowReadFiles: ocAllowRead,
+          extraRwSubpaths: [runtimeDir],
+          allowedLocalPorts,
+          allowRemoteNetwork: !isLocalTarget,
+          strictSockets: true,
+          execCwd: effectiveCwd,
+          runDir: runtimeDir,
+          piBinary: snapshot.opencode.binary,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents: effectiveSubagents,
+        });
+        const profilePath = join(jobDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, snapshot.opencode.binary, ...ocArgs];
+      }
+    } else {
+      const authTypes = readPiAuthTypes(sourceAgentDir);
+      const useOAuthSymlink =
+        targetAuthType === 'oauth' || authTypes.get(targetProvider) === 'oauth';
+      const authMount = mountPiAuth(sourceAgentDir, agentDir, { useOAuthSymlink });
+
+      const modelsSrc = join(sourceAgentDir, 'models.json');
+      const modelsDst = join(agentDir, 'models.json');
+      if (existsSync(modelsSrc)) {
+        cpSync(modelsSrc, modelsDst, { dereference: true });
+        chmodSync(modelsDst, 0o600);
+      }
+
+      const modelsStoreSrc = join(sourceAgentDir, 'models-store.json');
+      const modelsStoreDst = join(agentDir, 'models-store.json');
+      if (existsSync(modelsStoreSrc)) {
+        cpSync(modelsStoreSrc, modelsStoreDst, { dereference: true });
+        chmodSync(modelsStoreDst, 0o600);
+      }
+
+      if (effectiveBaseUrl) {
+        if (!existsSync(modelsDst)) {
+          throw new Error(`Cannot rewrite baseUrl: models.json not found in ${sourceAgentDir}`);
+        }
+        const modelsJson = JSON.parse(readFileSync(modelsDst, 'utf8'));
+        if (!modelsJson.providers || typeof modelsJson.providers !== 'object') {
+          modelsJson.providers = {};
+        }
+        if (targetProvider === 'magpie') {
+          if (!modelsJson.providers.magpie || typeof modelsJson.providers.magpie !== 'object') {
+            throw new Error('Cannot rewrite baseUrl: providers.magpie not found in models.json');
+          }
+          modelsJson.providers.magpie.baseUrl = effectiveBaseUrl;
+          if (Array.isArray(modelsJson.providers.magpie.models)) {
+            for (const m of modelsJson.providers.magpie.models) {
+              if (m && typeof m === 'object' && Object.prototype.hasOwnProperty.call(m, 'baseUrl')) {
+                m.baseUrl = effectiveBaseUrl;
+              }
+            }
+          }
+        } else {
+          if (
+            !modelsJson.providers[targetProvider] ||
+            typeof modelsJson.providers[targetProvider] !== 'object'
+          ) {
+            modelsJson.providers[targetProvider] = {};
+          }
+          modelsJson.providers[targetProvider].baseUrl = effectiveBaseUrl;
+          if (Array.isArray(modelsJson.providers[targetProvider].models)) {
+            for (const m of modelsJson.providers[targetProvider].models) {
+              if (m && typeof m === 'object' && Object.prototype.hasOwnProperty.call(m, 'baseUrl')) {
+                m.baseUrl = effectiveBaseUrl;
+              }
+            }
+          }
+        }
+        writeFileSync(modelsDst, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
+        chmodSync(modelsDst, 0o600);
+      }
+
+      if (bridge) {
+        writeFileSync(
+          join(agentDir, 'mcp.json'),
+          JSON.stringify(bridge.mcpConfig, null, 2) + '\n',
+          { mode: 0o600 }
+        );
+        chmodSync(join(agentDir, 'mcp.json'), 0o600);
+      }
+
+      if (effectiveSubagents === 'self') {
+        writeFileSync(
+          join(agentDir, 'subagents-lite.json'),
+          JSON.stringify(
+            {
+              agent: {
+                default: null,
+                includeContextFiles: false,
+                loadExtensionsImplicitly: false,
+                loadSkillsImplicitly: false,
+              },
+              concurrency: { default: 2 },
+            },
+            null,
+            2
+          ) + '\n',
+          { mode: 0o600 }
+        );
+      }
+
+      const cliTools = [...presetDef.tools];
+      if (bridge) {
+        cliTools.push('mcp__*');
+        if (bridge.deferredServerNames.length > 0 && !cliTools.includes('tool_search')) {
+          cliTools.push('tool_search');
+        }
+      }
+      if (effectiveSubagents === 'self') {
+        for (const extTool of SUBAGENT_EXTENSION_TOOLS) {
+          if (!cliTools.includes(extTool)) cliTools.push(extTool);
+        }
+      }
+
+      const thinkingBudgets =
+        resolvedThinking === 'xhigh' || resolvedThinking === 'max'
+          ? (() => {
+              const targetBudget = resolvedThinking === 'max' ? 65536 : 32768;
+              const maxOut = catalogModel?.maxTokens;
+              const safeBudget =
+                typeof maxOut === 'number' && maxOut > 4096
+                  ? Math.max(16384, Math.min(targetBudget, maxOut - 4096))
+                  : targetBudget;
+              return { high: safeBudget };
+            })()
+          : null;
+
+      const settings = {
+        enableInstallTelemetry: false,
+        defaultProvider: targetProvider,
+        defaultModel: rawModelId,
+        ...(resolvedThinking ? { defaultThinkingLevel: resolvedThinking } : {}),
+        ...(thinkingBudgets ? { thinkingBudgets } : {}),
+        defaultProjectTrust: 'never',
+        quietStartup: true,
+        images: { blockImages: !allowImages },
+        defaultTools: cliTools,
+        compaction: computeCompactionSettings(catalogModel),
+      };
+      writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', {
+        mode: 0o600,
+      });
+
+      const scrubbedEnv = buildScrubbedEnv(agentDir, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        scrubbedEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runtimeDir, 'bin');
+        mkdirSync(binDir, { recursive: true, mode: 0o700 });
+        const pyLink = join(binDir, 'python');
+        try {
+          rmSync(pyLink, { force: true });
+        } catch {
+          // ignore
+        }
+        symlinkSync(python3Path, pyLink);
+        scrubbedEnv.PATH = scrubbedEnv.PATH ? `${binDir}${delimiter}${scrubbedEnv.PATH}` : binDir;
+      }
+
+      const extensionArgs = ['--no-extensions'];
+      if (bridge) {
+        extensionArgs.push('-e', 'builtin:mcp', '-e', 'builtin:tool-search');
+      }
+      if (effectiveSubagents === 'self') {
+        extensionArgs.push('-e', subagentsEntryPath);
+      }
+
+      const skillArgs = ['--no-skills'];
+      for (const sp of resolvedSkillPaths) {
+        skillArgs.push('--skill', sp);
+      }
+
+      const args = [
+        '-p',
+        '--mode',
+        'json',
+        '--session',
+        sessionPath,
+        '--provider',
+        targetProvider,
+        '--model',
+        rawModelId,
+        ...(resolvedThinking ? ['--thinking', resolvedThinking] : []),
+        ...(cliTools.length > 0 ? ['--tools', cliTools.join(',')] : ['--no-tools']),
+        ...extensionArgs,
+        ...(bridge ? [] : ['--no-mcp']),
+        ...skillArgs,
+        '--no-prompt-templates',
+        '--no-themes',
+        '--no-approve',
+        ...(!presetDef.allowContextFiles ? ['--no-context-files'] : []),
+        ...(systemAppendix ? ['--append-system-prompt', systemAppendix] : []),
+        '--',
+        prompt.trim(),
+      ];
+
+      spawnCmd = snapshot.pi.binary;
+      spawnArgs = args;
+      spawnEnv = scrubbedEnv;
+
+      if (effectiveSandbox === 'seatbelt') {
+        const runHomeDir = join(runtimeDir, 'home');
+        const runTmpDir = join(runtimeDir, 'tmp');
+        mkdirSync(runHomeDir, { recursive: true, mode: 0o700 });
+        mkdirSync(runTmpDir, { recursive: true, mode: 0o700 });
+        spawnEnv.HOME = safeRealpath(runHomeDir);
+        spawnEnv.TMPDIR = safeRealpath(runTmpDir);
+
+        const gatewayPort = resolvePortFromBaseUrl(effectiveBaseUrl, snapshot.gatewayPort);
+        const allowedLocalPorts = [gatewayPort, ...(bridge ? [bridge.port] : [])];
+        const extraRwSubpaths = [runtimeDir];
+        const extraRwFiles = [];
+        if (authMount.mode === 'symlink' && authMount.sourceRealPath) {
+          extraRwFiles.push(authMount.sourceRealPath);
+          extraRwSubpaths.push(`${authMount.sourceRealPath}.lock`);
+        }
+
+        // Grant Seatbelt rw ONLY to runtimeDir (not jobDir), protecting meta.json/state.json/lock
+        const profileText = buildSeatbeltProfile({
+          harness: 'pi',
+          denyRoots: effectiveDenyRoots,
+          allowReadFiles: effectiveAllowReadFiles,
+          extraRwSubpaths,
+          extraRwFiles,
+          allowedLocalPorts,
+          allowRemoteNetwork: !isLocalTarget,
+          strictSockets: true,
+          execCwd: effectiveCwd,
+          runDir: runtimeDir,
+          piBinary: snapshot.pi.binary,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents: effectiveSubagents,
+        });
+        const profilePath = join(jobDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, snapshot.pi.binary, ...args];
+      }
     }
 
     const prevTel = prevState?.telemetry || {};
@@ -675,12 +912,15 @@ export async function runWorkerTask({
     currentState = {
       jobId: resolvedJobId,
       title: effectiveTitle,
+      harness: targetHarness,
+      provider: targetProvider,
       preset: presetDef.id,
       model: resolvedModel,
       thinking: resolvedThinking,
       cwd: effectiveCwd,
       status: 'running',
       runSeq,
+      ...(opencodeSessionId ? { opencodeSessionId } : {}),
       supervisorPid: process.pid,
       supervisorStartTime: jobLock.payload.startTime || getProcessStartTime(process.pid),
       childPid: null,
@@ -707,6 +947,7 @@ export async function runWorkerTask({
       type: 'run_start',
       action,
       runSeq,
+      harness: targetHarness,
       model: resolvedModel,
       preset: presetDef.id,
       promptPreview: redactText(prompt, 120),
@@ -720,6 +961,9 @@ export async function runWorkerTask({
       currentState.updatedAt = new Date().toISOString();
       currentState.telemetry = buildTelemetryObject();
       currentState.alert = alertState;
+      if (opencodeSessionId) {
+        currentState.opencodeSessionId = opencodeSessionId;
+      }
       try {
         writeJsonAtomic(statePath, currentState);
       } catch {
@@ -733,7 +977,7 @@ export async function runWorkerTask({
 
     child = spawn(spawnCmd, spawnArgs, {
       cwd: effectiveCwd,
-      env: scrubbedEnv,
+      env: spawnEnv,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -822,7 +1066,24 @@ export async function runWorkerTask({
       crlfDelay: Infinity,
     });
 
+    let ocStepTextParts = [];
+    const persistOpenCodeSessionId = (sid) => {
+      if (!sid) return;
+      opencodeSessionId = sid;
+      currentState.opencodeSessionId = sid;
+      if (!opencodeSessionPersisted && frozenMeta) {
+        opencodeSessionPersisted = true;
+        frozenMeta.opencodeSessionId = sid;
+        try {
+          writeJsonAtomic(metaPath, frozenMeta);
+        } catch {
+          // non-fatal
+        }
+      }
+    };
+
     rl.on('line', (line) => {
+      if (maxTurnsReached) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let event;
@@ -832,6 +1093,118 @@ export async function runWorkerTask({
         return;
       }
       if (!event || typeof event !== 'object') return;
+
+      if (targetHarness === 'opencode') {
+        const parsed = parseOpenCodeEvent(event);
+        if (!parsed) return;
+        if (parsed.sessionId) {
+          persistOpenCodeSessionId(parsed.sessionId);
+        }
+        if (parsed.kind === 'turn_start') {
+          turnStartPerf = performance.now();
+          firstGenPerf = null;
+          ocStepTextParts = [];
+          currentState.currentActivity = `Turn ${Number(prevTel.turns || 0) + runTurns + 1} thinking...`;
+          flushState(false);
+        } else if (parsed.kind === 'reasoning' || parsed.kind === 'text') {
+          const now = performance.now();
+          if (ttftMs === null) {
+            ttftMs = Math.max(0, Math.round(now - turnStartPerf));
+          }
+          if (firstGenPerf === null) {
+            firstGenPerf = now;
+          }
+          if (parsed.kind === 'text') {
+            if (parsed.genSec && parsed.genSec > 0) {
+              genDurationSec += parsed.genSec;
+            }
+            if (parsed.text) {
+              ocStepTextParts.push(parsed.text);
+              finalText = ocStepTextParts.join('\n');
+            }
+          }
+        } else if (parsed.kind === 'tool_use') {
+          const toolName = parsed.toolName || 'tool';
+          const redactedArgs = redactText(JSON.stringify(redactObject(parsed.args || {})), 120);
+          currentState.currentActivity = `Running ${toolName}`;
+          appendJobEvent(jobDir, {
+            type: 'tool_start',
+            tool: toolName,
+            summary: redactedArgs,
+          });
+          if (parsed.isError) {
+            consecutiveToolErrors += 1;
+            if (consecutiveToolErrors >= RETRY_ALERT_THRESHOLD) {
+              alertState = {
+                level: 'warn',
+                code: 'RETRY_LOOP',
+                message: `${consecutiveToolErrors} consecutive tool errors (last: ${toolName})`,
+              };
+            }
+          } else {
+            consecutiveToolErrors = 0;
+            if (alertState?.code === 'RETRY_LOOP') {
+              alertState = null;
+            }
+          }
+          appendJobEvent(jobDir, {
+            type: 'tool_end',
+            tool: toolName,
+            isError: parsed.isError,
+          });
+          flushState(true);
+        } else if (parsed.kind === 'turn_end') {
+          runTurns += 1;
+          actualProvider = targetProvider;
+          actualModel = resolvedModel;
+          stopReason = parsed.stopReason || stopReason;
+          if (ttftMs === null) {
+            ttftMs = Math.max(0, Math.round(performance.now() - turnStartPerf));
+          }
+          if (firstGenPerf !== null && genDurationSec === 0) {
+            const deltaSec = (performance.now() - firstGenPerf) / 1000;
+            if (deltaSec > 0) genDurationSec += deltaSec;
+          }
+          firstGenPerf = null;
+
+          const u = parsed.usage;
+          const ctxTokens = u.input + u.cacheRead + u.cacheWrite;
+          if (ctxTokens > runPeakContext) runPeakContext = ctxTokens;
+          runFreshInput += u.input;
+          runCacheRead += u.cacheRead;
+          runCacheWrite += u.cacheWrite;
+          runOutput += u.output;
+          runCostUsd += parsed.costUsd;
+          if (ocStepTextParts.length > 0) {
+            finalText = ocStepTextParts.join('\n');
+          }
+
+          appendJobEvent(jobDir, {
+            type: 'turn_metrics',
+            turn: runTurns,
+            stopReason: parsed.stopReason || null,
+            outputTokens: u.output,
+          });
+          flushState(true);
+          if (effectiveMaxTurns > 0 && runTurns >= effectiveMaxTurns && !maxTurnsReached) {
+            maxTurnsReached = true;
+            alertState = {
+              level: 'warn',
+              code: 'MAX_TURNS_REACHED',
+              message: `Reached max turns limit (${effectiveMaxTurns}).`,
+            };
+            appendJobEvent(jobDir, {
+              type: 'max_turns_cutoff',
+              maxTurns: effectiveMaxTurns,
+            });
+            terminateActiveProcess();
+          }
+        } else if (parsed.kind === 'error') {
+          eventError = parsed.message;
+          stopReason = 'error';
+        }
+        return;
+      }
 
       if (event.type === 'turn_start') {
         turnStartPerf = performance.now();
@@ -1093,17 +1466,29 @@ export async function runWorkerTask({
       ...(lastError ? { error: redactText(lastError, 120) } : {}),
     });
 
+    const resolvedActualProvider = actualProvider || targetProvider;
+    const formattedActualModel =
+      targetHarness === 'opencode'
+        ? resolvedModel
+        : resolvedActualProvider === 'magpie'
+          ? actualModel || rawModelId
+          : actualModel && !actualModel.includes('/')
+            ? `${resolvedActualProvider}/${actualModel}`
+            : actualModel || resolvedModel;
+
     const result = {
       ok: overallOk,
       jobId: resolvedJobId,
       action,
       runSeq,
       status: finalStatus,
+      harness: targetHarness,
       preset: presetDef.id,
-      model: actualModel || resolvedModel,
-      actualProvider: actualProvider || 'magpie',
-      actualModel: actualModel || resolvedModel,
+      model: formattedActualModel,
+      actualProvider: resolvedActualProvider,
+      actualModel: formattedActualModel,
       actualThinking: actualThinking || resolvedThinking,
+      ...(opencodeSessionId ? { opencodeSessionId } : {}),
       stopReason,
       maxTurnsReached,
       turns: runTurns,
@@ -1179,24 +1564,34 @@ export async function runWorkerTask({
       await bridge.close();
     }
 
-    // Remove ephemeral secret files from stable agentDir
-    for (const secretFile of [join(agentDir, 'auth.json'), join(agentDir, 'mcp.json')]) {
-      try {
-        rmSync(secretFile, { force: true });
-      } catch {
-        // ignore
-      }
+    // Remove ephemeral secret files (never following symlinks on auth.json)
+    for (const secretFile of [
+      join(agentDir, 'auth.json'),
+      join(agentDir, 'mcp.json'),
+      join(runtimeDir, 'opencode.json'),
+    ]) {
+      removeEphemeralFile(secretFile);
     }
 
     // Only append usage ledger if the run actually started (locks acquired + runSeq committed)
     if (runStarted && presetDef && resolvedModel) {
+      const ledgerProvider = actualProvider || targetProvider;
+      const ledgerModel =
+        targetHarness === 'opencode'
+          ? resolvedModel
+          : ledgerProvider === 'magpie'
+            ? actualModel || rawModelId
+            : actualModel && !actualModel.includes('/')
+              ? `${ledgerProvider}/${actualModel}`
+              : actualModel || resolvedModel;
       try {
         appendUsageLedger({
           idempotencyKey: `${resolvedJobId}#${runSeq}`,
           jobId: resolvedJobId,
           runSeq,
+          harness: targetHarness,
           preset: presetDef.id,
-          model: actualModel || resolvedModel,
+          model: ledgerModel,
           thinking: actualThinking || resolvedThinking,
           freshInputTokens: runFreshInput,
           cacheReadTokens: runCacheRead,

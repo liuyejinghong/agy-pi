@@ -6,6 +6,7 @@ import {
   constants,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -13,6 +14,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +22,21 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import readline from 'node:readline';
 
-import { getCatalogSnapshot, resolvePiAgentDir } from './catalog.mjs';
+import {
+  getCatalogSnapshot,
+  readPiAuthTypes,
+  resolveModelSelection,
+  resolvePiAgentDir,
+} from './catalog.mjs';
+import {
+  buildOpenCodeEnv,
+  buildOpenCodeRunArgs,
+  buildOpenCodeRuntimeConfig,
+  getProviderEnvKeys,
+  parseOpenCodeEvent,
+  resolveOpenCodeConfigDir,
+  resolveOpenCodeDataDir,
+} from './opencode.mjs';
 import { computeCompactionSettings } from './presets.mjs';
 
 export const DEFAULT_TMP_ROOT = join(tmpdir(), 'agy-pi-runs');
@@ -37,8 +53,10 @@ const ALLOWED_ENV_KEYS = [
   'TERM',
   'HTTP_PROXY',
   'HTTPS_PROXY',
+  'ALL_PROXY',
   'http_proxy',
   'https_proxy',
+  'all_proxy',
 ];
 
 const ORPHAN_NO_PID_MAX_AGE_MS = 60_000;
@@ -121,7 +139,14 @@ export function reapDeadRuns(tmpRoot = DEFAULT_TMP_ROOT) {
   return { reaped, remaining };
 }
 
-const PROXY_ENV_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']);
+const PROXY_ENV_KEYS = new Set([
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+]);
 
 function mergeNoProxy(existing) {
   const parts = String(existing || '')
@@ -134,7 +159,7 @@ function mergeNoProxy(existing) {
   return parts.join(',');
 }
 
-export function buildScrubbedEnv(agentDir, { stripProxy = false } = {}) {
+export function buildScrubbedEnv(agentDir, { stripProxy = false, provider = null } = {}) {
   const env = {};
   for (const key of ALLOWED_ENV_KEYS) {
     if (stripProxy && PROXY_ENV_KEYS.has(key)) continue;
@@ -142,13 +167,48 @@ export function buildScrubbedEnv(agentDir, { stripProxy = false } = {}) {
       env[key] = process.env[key];
     }
   }
-  env.PI_CODING_AGENT_DIR = agentDir;
+  if (provider) {
+    for (const key of getProviderEnvKeys(provider)) {
+      if (process.env[key] !== undefined && process.env[key] !== '') {
+        env[key] = process.env[key];
+      }
+    }
+  }
+  if (agentDir) {
+    env.PI_CODING_AGENT_DIR = agentDir;
+  }
   const noProxyVal = stripProxy
     ? '127.0.0.1,localhost'
     : mergeNoProxy(process.env.NO_PROXY || process.env.no_proxy || '');
   env.NO_PROXY = noProxyVal;
   env.no_proxy = noProxyVal;
   return env;
+}
+
+export function removeEphemeralFile(filePath) {
+  try {
+    lstatSync(filePath);
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function mountPiAuth(sourceAgentDir, targetAgentDir, { useOAuthSymlink = false } = {}) {
+  const srcPath = join(sourceAgentDir, 'auth.json');
+  const dstPath = join(targetAgentDir, 'auth.json');
+  removeEphemeralFile(dstPath);
+  if (!existsSync(srcPath)) {
+    return { mounted: false, mode: 'none', sourceRealPath: null };
+  }
+  if (useOAuthSymlink) {
+    const sourceRealPath = safeRealpath(srcPath);
+    symlinkSync(sourceRealPath, dstPath);
+    return { mounted: true, mode: 'symlink', sourceRealPath };
+  }
+  const copied = copySanitizedAuth(sourceAgentDir, targetAgentDir);
+  return { mounted: copied, mode: copied ? 'sanitized' : 'none', sourceRealPath: null };
 }
 
 export function copySanitizedAuth(sourceAgentDir, targetAgentDir) {
@@ -352,8 +412,11 @@ export function buildSeatbeltProfile({
   denyRoots = [],
   allowReadFiles = [],
   extraRwSubpaths = [],
+  extraRwFiles = [],
   allowedLocalPorts = null,
+  allowRemoteNetwork = false,
   strictSockets = false,
+  harness = 'pi',
   execCwd,
   runDir,
   piBinary,
@@ -374,10 +437,10 @@ export function buildSeatbeltProfile({
   const runDirReal = safeRealpath(runDir);
   const piBinAbs = resolve(piBinary);
   const piBinReal = safeRealpath(piBinary);
-  const installDirAbs = resolve(join(sourceAgentDir, 'install'));
-  const installDirReal = safeRealpath(installDirAbs);
-  const npmDirAbs = resolve(join(sourceAgentDir, 'npm'));
-  const npmDirReal = safeRealpath(npmDirAbs);
+  const installDirAbs = sourceAgentDir ? resolve(join(sourceAgentDir, 'install')) : null;
+  const installDirReal = installDirAbs ? safeRealpath(installDirAbs) : null;
+  const npmDirAbs = sourceAgentDir ? resolve(join(sourceAgentDir, 'npm')) : null;
+  const npmDirReal = npmDirAbs ? safeRealpath(npmDirAbs) : null;
   const nodeExecAbs = resolve(nodeExecPath);
   const nodeExecReal = safeRealpath(nodeExecPath);
   const nodePrefixAbs = resolve(dirname(dirname(nodeExecAbs)));
@@ -403,6 +466,16 @@ export function buildSeatbeltProfile({
     extraRwRealSet.add(real);
   }
 
+  const extraRwFileEntries = [];
+  const extraRwFileRealSet = new Set();
+  for (const filePath of Array.isArray(extraRwFiles) ? extraRwFiles : []) {
+    if (typeof filePath !== 'string' || !filePath.trim()) continue;
+    const abs = resolve(filePath.trim());
+    const real = safeRealpath(abs);
+    extraRwFileEntries.push(abs, real);
+    extraRwFileRealSet.add(real);
+  }
+
   const ancestorSeeds = [
     execCwdAbs,
     execCwdReal,
@@ -410,16 +483,16 @@ export function buildSeatbeltProfile({
     runDirReal,
     piBinAbs,
     piBinReal,
-    installDirAbs,
-    installDirReal,
+    ...(harness === 'pi' && installDirAbs ? [installDirAbs, installDirReal] : []),
     nodeExecAbs,
     nodeExecReal,
     nodePrefixAbs,
     nodePrefixReal,
     ...allowReadEntries,
     ...extraRwEntries,
+    ...extraRwFileEntries,
   ];
-  if (subagents === 'self') {
+  if (harness === 'pi' && subagents === 'self' && npmDirAbs) {
     ancestorSeeds.push(npmDirAbs, npmDirReal);
   }
   const metadataLiterals = collectAncestorDirs(ancestorSeeds);
@@ -435,11 +508,13 @@ export function buildSeatbeltProfile({
 
   addReadFilter(`(literal ${sbQuote(piBinReal)})`);
   addReadFilter(`(literal ${sbQuote(piBinAbs)})`);
-  addReadFilter(`(subpath ${sbQuote(installDirReal)})`);
+  if (harness === 'pi' && installDirReal) {
+    addReadFilter(`(subpath ${sbQuote(installDirReal)})`);
+  }
   if (deniedSubpaths.some((root) => isPathUnder(nodeExecReal, root))) {
     addReadFilter(`(subpath ${sbQuote(nodePrefixReal)})`);
   }
-  if (subagents === 'self') {
+  if (harness === 'pi' && subagents === 'self' && npmDirReal) {
     addReadFilter(`(subpath ${sbQuote(npmDirReal)})`);
   }
   for (const realFile of allowReadRealSet) {
@@ -469,21 +544,31 @@ export function buildSeatbeltProfile({
   lines.push(
     `(allow file-read* file-write* ${rwSubpaths.map((p) => `(subpath ${sbQuote(p)})`).join(' ')})`
   );
-  lines.push('(deny network-outbound)');
-  const validPorts = Array.isArray(allowedLocalPorts)
-    ? Array.from(
-        new Set(allowedLocalPorts.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))
-      )
-    : [];
-  if (validPorts.length > 0) {
-    for (const port of validPorts) {
-      lines.push(`(allow network-outbound (remote ip "localhost:${port}"))`);
-    }
-  } else {
-    lines.push('(allow network-outbound (remote ip "localhost:*"))');
+  if (extraRwFileRealSet.size > 0) {
+    lines.push(
+      `(allow file-read* file-write* ${Array.from(extraRwFileRealSet).map((p) => `(literal ${sbQuote(p)})`).join(' ')})`
+    );
   }
-  if (!strictSockets) {
-    lines.push('(allow network-outbound (remote unix-socket))');
+
+  if (allowRemoteNetwork) {
+    lines.push('(allow network-outbound)');
+  } else {
+    lines.push('(deny network-outbound)');
+    const validPorts = Array.isArray(allowedLocalPorts)
+      ? Array.from(
+          new Set(allowedLocalPorts.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))
+        )
+      : [];
+    if (validPorts.length > 0) {
+      for (const port of validPorts) {
+        lines.push(`(allow network-outbound (remote ip "localhost:${port}"))`);
+      }
+    } else {
+      lines.push('(allow network-outbound (remote ip "localhost:*"))');
+    }
+    if (!strictSockets) {
+      lines.push('(allow network-outbound (remote unix-socket))');
+    }
   }
 
   return lines.join('\n') + '\n';
@@ -531,6 +616,7 @@ function parseExecTools(tools) {
 
 export async function runPiTask({
   mode = 'review',
+  harness,
   modelId,
   thinking,
   prompt,
@@ -573,32 +659,31 @@ export async function runPiTask({
   reapDeadRuns(tmpRoot);
 
   const snapshot = getCatalogSnapshot();
-  if (!snapshot.pi.installed || !snapshot.pi.binary) {
-    throw new Error('pi binary not found. Install pi or set AGY_PI_BIN.');
-  }
+  const sourceAgentDir = resolvePiAgentDir();
+  const selection = resolveModelSelection(snapshot, {
+    modelId,
+    harness,
+    mode,
+    piAgentDir: sourceAgentDir,
+  });
 
-  let resolvedModel = modelId;
-  if (!resolvedModel) {
-    if (mode === 'ping') {
-      resolvedModel =
-        snapshot.testModel ||
-        snapshot.defaultReviewer ||
-        snapshot.models.find((m) => m.enabled)?.id ||
-        null;
-    } else {
-      resolvedModel =
-        snapshot.defaultReviewer ||
-        snapshot.models.find((m) => m.enabled)?.id ||
-        null;
+  const targetHarness = selection.harness;
+  const targetProvider = selection.provider;
+  const rawModelId = selection.rawModelId;
+  const resolvedModel = selection.id;
+  const catalogModel = selection.catalogModel;
+  const isLocalTarget = selection.isLocal;
+
+  if (targetHarness === 'opencode') {
+    if (!snapshot.opencode?.installed || !snapshot.opencode?.binary) {
+      throw new Error('opencode binary not found. Install opencode or set AGY_OPENCODE_BIN.');
+    }
+  } else {
+    if (!snapshot.pi.installed || !snapshot.pi.binary) {
+      throw new Error('pi binary not found. Install pi or set AGY_PI_BIN.');
     }
   }
-  if (!resolvedModel) {
-    throw new Error(
-      `No enabled model available for mode "${mode}". Enable a model or pass --model.`
-    );
-  }
 
-  const catalogModel = snapshot.models.find((m) => m.id === resolvedModel) || null;
   let resolvedThinking = null;
   if (thinking !== undefined && thinking !== null && thinking !== '') {
     if (
@@ -644,9 +729,8 @@ export async function runPiTask({
     }
   }
 
-  const sourceAgentDir = resolvePiAgentDir();
   let subagentsEntryPath = null;
-  if (subagents === 'self') {
+  if (targetHarness === 'pi' && subagents === 'self') {
     subagentsEntryPath = join(
       sourceAgentDir,
       'npm',
@@ -672,6 +756,7 @@ export async function runPiTask({
   let abortedBySignal = null;
   let onSigInt = null;
   let onSigTerm = null;
+  let authLinkPathToClean = null;
 
   const terminateChild = () => {
     if (!child || !child.pid) return;
@@ -690,62 +775,10 @@ export async function runPiTask({
   try {
     writeFileSync(join(runDir, 'pid'), `${process.pid}\n`, { mode: 0o600 });
 
-    const agentDir = join(runDir, 'agent');
-    mkdirSync(agentDir, { mode: 0o700 });
-    mkdirSync(join(agentDir, 'agents'), { mode: 0o700 });
-
-    copySanitizedAuth(sourceAgentDir, agentDir);
-    const modelsSrc = join(sourceAgentDir, 'models.json');
-    if (existsSync(modelsSrc)) {
-      const modelsDst = join(agentDir, 'models.json');
-      cpSync(modelsSrc, modelsDst, { dereference: true });
-      chmodSync(modelsDst, 0o600);
-    }
-
-    if (typeof baseUrl === 'string' && baseUrl.trim()) {
-      const modelsDst = join(agentDir, 'models.json');
-      if (!existsSync(modelsDst)) {
-        throw new Error(`Cannot rewrite baseUrl: models.json not found in ${sourceAgentDir}`);
-      }
-      const modelsJson = JSON.parse(readFileSync(modelsDst, 'utf8'));
-      if (!modelsJson?.providers?.magpie || typeof modelsJson.providers.magpie !== 'object') {
-        throw new Error('Cannot rewrite baseUrl: providers.magpie not found in models.json');
-      }
-      const rewrittenBaseUrl = baseUrl.trim();
-      modelsJson.providers.magpie.baseUrl = rewrittenBaseUrl;
-      if (Array.isArray(modelsJson.providers.magpie.models)) {
-        for (const model of modelsJson.providers.magpie.models) {
-          if (model && typeof model === 'object' && Object.prototype.hasOwnProperty.call(model, 'baseUrl')) {
-            model.baseUrl = rewrittenBaseUrl;
-          }
-        }
-      }
-      writeFileSync(modelsDst, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
-      chmodSync(modelsDst, 0o600);
-    }
-
-    if (subagents === 'self') {
-      const subagentsConfig = {
-        agent: {
-          default: null,
-          includeContextFiles: false,
-          loadExtensionsImplicitly: false,
-          loadSkillsImplicitly: false,
-        },
-        concurrency: {
-          default: 2,
-        },
-      };
-      writeFileSync(
-        join(agentDir, 'subagents-lite.json'),
-        JSON.stringify(subagentsConfig, null, 2) + '\n',
-        { mode: 0o600 }
-      );
-    }
-
     let defaultTools = [];
     let toolArgs = [];
     let contextArgs = [];
+    let effectiveAllowContext = false;
     let execCwd = cwd ? resolve(cwd) : process.cwd();
     let workspaceDir = null;
 
@@ -753,11 +786,13 @@ export async function runPiTask({
       defaultTools = [];
       toolArgs = ['--no-tools'];
       contextArgs = ['--no-context-files'];
+      effectiveAllowContext = false;
       execCwd = cwd ? resolve(cwd) : runDir;
     } else if (mode === 'review') {
       defaultTools = ['read', 'grep', 'find', 'ls'];
       toolArgs = ['--tools', 'read,grep,find,ls'];
-      contextArgs = allowContextFiles === false ? ['--no-context-files'] : [];
+      effectiveAllowContext = allowContextFiles !== false;
+      contextArgs = effectiveAllowContext ? [] : ['--no-context-files'];
       execCwd = cwd ? resolve(cwd) : process.cwd();
     } else if (mode === 'bench') {
       workspaceDir = join(runDir, 'workspace');
@@ -777,124 +812,332 @@ export async function runPiTask({
         defaultTools = ['read', 'grep', 'find', 'ls'];
         toolArgs = ['--tools', 'read,grep,find,ls'];
       }
-      contextArgs = allowContextFiles === true ? [] : ['--no-context-files'];
+      effectiveAllowContext = allowContextFiles === true;
+      contextArgs = effectiveAllowContext ? [] : ['--no-context-files'];
       execCwd = workspaceDir;
     } else if (mode === 'exec') {
       const parsedTools = parseExecTools(tools);
       defaultTools = parsedTools.defaultTools;
       toolArgs = parsedTools.noTools ? ['--no-tools'] : ['--tools', defaultTools.join(',')];
-      contextArgs = allowContextFiles === true ? [] : ['--no-context-files'];
+      effectiveAllowContext = allowContextFiles === true;
+      contextArgs = effectiveAllowContext ? [] : ['--no-context-files'];
       execCwd = resolvedExecCwd;
     }
 
-    if (subagents === 'self' && toolArgs[0] === '--tools') {
-      const cliTools = [...defaultTools];
-      for (const extTool of SUBAGENT_EXTENSION_TOOLS) {
-        if (!cliTools.includes(extTool)) {
-          cliTools.push(extTool);
-        }
-      }
-      toolArgs = ['--tools', cliTools.join(',')];
-    }
+    const shouldStripProxy =
+      isLocalTarget &&
+      (sandbox === 'seatbelt' || mode === 'review' || mode === 'bench' || mode === 'ping');
 
-    const thinkingBudgets =
-      resolvedThinking === 'xhigh' || resolvedThinking === 'max'
-        ? (() => {
-            const targetBudget = resolvedThinking === 'max' ? 65536 : 32768;
-            const maxOut = catalogModel?.maxTokens;
-            const safeBudget =
-              typeof maxOut === 'number' && maxOut > 4096
-                ? Math.max(16384, Math.min(targetBudget, maxOut - 4096))
-                : targetBudget;
-            return { high: safeBudget };
-          })()
-        : null;
+    let spawnCmd = null;
+    let spawnArgs = [];
+    let spawnEnv = null;
 
-    const settings = {
-      enableInstallTelemetry: false,
-      defaultProvider: 'magpie',
-      defaultModel: resolvedModel,
-      ...(resolvedThinking ? { defaultThinkingLevel: resolvedThinking } : {}),
-      ...(thinkingBudgets ? { thinkingBudgets } : {}),
-      defaultProjectTrust: 'never',
-      quietStartup: true,
-      images: { blockImages: !allowImages },
-      defaultTools,
-      compaction: computeCompactionSettings(catalogModel),
-    };
-    writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', {
-      mode: 0o600,
-    });
-
-    const scrubbedEnv = buildScrubbedEnv(agentDir, {
-      stripProxy: sandbox === 'seatbelt' || mode === 'review' || mode === 'bench' || mode === 'ping',
-    });
-    const python3Path = resolveExecutableOnPath(
-      'python3',
-      scrubbedEnv.PATH || process.env.PATH || ''
-    );
-    if (python3Path) {
-      const binDir = join(runDir, 'bin');
-      mkdirSync(binDir, { mode: 0o700 });
-      symlinkSync(python3Path, join(binDir, 'python'));
-      scrubbedEnv.PATH = scrubbedEnv.PATH ? `${binDir}${delimiter}${scrubbedEnv.PATH}` : binDir;
-    }
-
-    const normalizedAtFiles = normalizeAtFiles(atFiles);
-    const extensionArgs =
-      subagents === 'self' ? ['--no-extensions', '-e', subagentsEntryPath] : ['--no-extensions'];
-    const args = [
-      '-p',
-      '--mode',
-      'json',
-      '--no-session',
-      '--provider',
-      'magpie',
-      '--model',
-      resolvedModel,
-      ...(resolvedThinking ? ['--thinking', resolvedThinking] : []),
-      ...toolArgs,
-      ...extensionArgs,
-      '--no-mcp',
-      '--no-skills',
-      '--no-prompt-templates',
-      '--no-themes',
-      '--no-approve',
-      ...contextArgs,
-      ...normalizedAtFiles,
-      '--',
-      resolvedPrompt,
-    ];
-
-    let spawnCmd = snapshot.pi.binary;
-    let spawnArgs = args;
-    if (sandbox === 'seatbelt') {
-      const runHomeDir = join(runDir, 'home');
-      const runTmpDir = join(runDir, 'tmp');
-      mkdirSync(runHomeDir, { mode: 0o700 });
-      mkdirSync(runTmpDir, { mode: 0o700 });
-      scrubbedEnv.HOME = safeRealpath(runHomeDir);
-      scrubbedEnv.TMPDIR = safeRealpath(runTmpDir);
-
-      const profileText = buildSeatbeltProfile({
-        denyRoots,
-        allowReadFiles,
-        execCwd,
-        runDir,
-        piBinary: snapshot.pi.binary,
-        sourceAgentDir,
-        nodeExecPath: process.execPath,
+    if (targetHarness === 'opencode') {
+      const ocConfigPath = join(runDir, 'opencode.json');
+      const ocDbPath = join(runDir, 'opencode.db');
+      const agentName = mode === 'ping' ? 'agy-ping' : mode === 'review' ? 'agy-review' : 'agy-exec';
+      const ocTools = mode === 'ping' ? ['read'] : defaultTools;
+      const ocConfig = buildOpenCodeRuntimeConfig({
+        agentName,
+        tools: ocTools,
+        noTools: ocTools.length === 0,
         subagents,
+        allowWeb: mode === 'exec',
+        webMode: mode === 'exec' ? 'auto' : 'off',
+        provider: targetProvider,
+        baseUrl: typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl.trim() : null,
       });
-      const profilePath = join(runDir, 'seatbelt.sb');
-      writeFileSync(profilePath, profileText, { mode: 0o600 });
-      spawnCmd = SEATBELT_BIN;
-      spawnArgs = ['-f', profilePath, snapshot.pi.binary, ...args];
+      writeFileSync(ocConfigPath, JSON.stringify(ocConfig, null, 2) + '\n', { mode: 0o600 });
+      chmodSync(ocConfigPath, 0o600);
+
+      const baseEnv = buildScrubbedEnv(null, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        baseEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runDir, 'bin');
+        mkdirSync(binDir, { mode: 0o700 });
+        symlinkSync(python3Path, join(binDir, 'python'));
+        baseEnv.PATH = baseEnv.PATH ? `${binDir}${delimiter}${baseEnv.PATH}` : binDir;
+      }
+
+      const ocEnv = buildOpenCodeEnv({
+        baseEnv,
+        dbPath: ocDbPath,
+        configPath: ocConfigPath,
+        provider: targetProvider,
+        allowContextFiles: effectiveAllowContext,
+        sandbox,
+        runtimeDir: runDir,
+      });
+
+      const ocArgs = buildOpenCodeRunArgs({
+        provider: targetProvider,
+        rawModelId,
+        thinking: resolvedThinking,
+        agentName,
+        atFiles,
+        prompt: resolvedPrompt,
+      });
+
+      spawnCmd = snapshot.opencode.binary;
+      spawnArgs = ocArgs;
+      spawnEnv = ocEnv;
+
+      if (sandbox === 'seatbelt') {
+        const runHomeDir = join(runDir, 'home');
+        const runTmpDir = join(runDir, 'tmp');
+        mkdirSync(runHomeDir, { mode: 0o700 });
+        mkdirSync(runTmpDir, { mode: 0o700 });
+        spawnEnv.HOME = safeRealpath(runHomeDir);
+        spawnEnv.TMPDIR = safeRealpath(runTmpDir);
+
+        const ocAllowRead = [...allowReadFiles];
+        const hostOcCfg = join(resolveOpenCodeConfigDir(), 'opencode.json');
+        const hostOcAuth = join(resolveOpenCodeDataDir(), 'auth.json');
+        if (existsSync(hostOcCfg)) ocAllowRead.push(hostOcCfg);
+        if (existsSync(hostOcAuth)) ocAllowRead.push(hostOcAuth);
+
+        const profileText = buildSeatbeltProfile({
+          harness: 'opencode',
+          denyRoots,
+          allowReadFiles: ocAllowRead,
+          allowRemoteNetwork: !isLocalTarget,
+          execCwd,
+          runDir,
+          piBinary: snapshot.opencode.binary,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents,
+        });
+        const profilePath = join(runDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, snapshot.opencode.binary, ...ocArgs];
+      }
+    } else {
+      const agentDir = join(runDir, 'agent');
+      mkdirSync(agentDir, { mode: 0o700 });
+      mkdirSync(join(agentDir, 'agents'), { mode: 0o700 });
+
+      const authTypes = readPiAuthTypes(sourceAgentDir);
+      const useOAuthSymlink =
+        selection.authType === 'oauth' || authTypes.get(targetProvider) === 'oauth';
+      const authMount = mountPiAuth(sourceAgentDir, agentDir, { useOAuthSymlink });
+      if (authMount.mounted) {
+        authLinkPathToClean = join(agentDir, 'auth.json');
+      }
+
+      const modelsSrc = join(sourceAgentDir, 'models.json');
+      if (existsSync(modelsSrc)) {
+        const modelsDst = join(agentDir, 'models.json');
+        cpSync(modelsSrc, modelsDst, { dereference: true });
+        chmodSync(modelsDst, 0o600);
+      }
+
+      const modelsStoreSrc = join(sourceAgentDir, 'models-store.json');
+      if (existsSync(modelsStoreSrc)) {
+        const modelsStoreDst = join(agentDir, 'models-store.json');
+        cpSync(modelsStoreSrc, modelsStoreDst, { dereference: true });
+        chmodSync(modelsStoreDst, 0o600);
+      }
+
+      if (typeof baseUrl === 'string' && baseUrl.trim()) {
+        const modelsDst = join(agentDir, 'models.json');
+        if (!existsSync(modelsDst)) {
+          throw new Error(`Cannot rewrite baseUrl: models.json not found in ${sourceAgentDir}`);
+        }
+        const modelsJson = JSON.parse(readFileSync(modelsDst, 'utf8'));
+        if (!modelsJson.providers || typeof modelsJson.providers !== 'object') {
+          modelsJson.providers = {};
+        }
+        const rewrittenBaseUrl = baseUrl.trim();
+        if (targetProvider === 'magpie') {
+          if (!modelsJson.providers.magpie || typeof modelsJson.providers.magpie !== 'object') {
+            throw new Error('Cannot rewrite baseUrl: providers.magpie not found in models.json');
+          }
+          modelsJson.providers.magpie.baseUrl = rewrittenBaseUrl;
+          if (Array.isArray(modelsJson.providers.magpie.models)) {
+            for (const model of modelsJson.providers.magpie.models) {
+              if (
+                model &&
+                typeof model === 'object' &&
+                Object.prototype.hasOwnProperty.call(model, 'baseUrl')
+              ) {
+                model.baseUrl = rewrittenBaseUrl;
+              }
+            }
+          }
+        } else {
+          if (
+            !modelsJson.providers[targetProvider] ||
+            typeof modelsJson.providers[targetProvider] !== 'object'
+          ) {
+            modelsJson.providers[targetProvider] = {};
+          }
+          modelsJson.providers[targetProvider].baseUrl = rewrittenBaseUrl;
+          if (Array.isArray(modelsJson.providers[targetProvider].models)) {
+            for (const model of modelsJson.providers[targetProvider].models) {
+              if (
+                model &&
+                typeof model === 'object' &&
+                Object.prototype.hasOwnProperty.call(model, 'baseUrl')
+              ) {
+                model.baseUrl = rewrittenBaseUrl;
+              }
+            }
+          }
+        }
+        writeFileSync(modelsDst, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
+        chmodSync(modelsDst, 0o600);
+      }
+
+      if (subagents === 'self') {
+        const subagentsConfig = {
+          agent: {
+            default: null,
+            includeContextFiles: false,
+            loadExtensionsImplicitly: false,
+            loadSkillsImplicitly: false,
+          },
+          concurrency: {
+            default: 2,
+          },
+        };
+        writeFileSync(
+          join(agentDir, 'subagents-lite.json'),
+          JSON.stringify(subagentsConfig, null, 2) + '\n',
+          { mode: 0o600 }
+        );
+      }
+
+      if (subagents === 'self' && toolArgs[0] === '--tools') {
+        const cliTools = [...defaultTools];
+        for (const extTool of SUBAGENT_EXTENSION_TOOLS) {
+          if (!cliTools.includes(extTool)) {
+            cliTools.push(extTool);
+          }
+        }
+        toolArgs = ['--tools', cliTools.join(',')];
+      }
+
+      const thinkingBudgets =
+        resolvedThinking === 'xhigh' || resolvedThinking === 'max'
+          ? (() => {
+              const targetBudget = resolvedThinking === 'max' ? 65536 : 32768;
+              const maxOut = catalogModel?.maxTokens;
+              const safeBudget =
+                typeof maxOut === 'number' && maxOut > 4096
+                  ? Math.max(16384, Math.min(targetBudget, maxOut - 4096))
+                  : targetBudget;
+              return { high: safeBudget };
+            })()
+          : null;
+
+      const settings = {
+        enableInstallTelemetry: false,
+        defaultProvider: targetProvider,
+        defaultModel: rawModelId,
+        ...(resolvedThinking ? { defaultThinkingLevel: resolvedThinking } : {}),
+        ...(thinkingBudgets ? { thinkingBudgets } : {}),
+        defaultProjectTrust: 'never',
+        quietStartup: true,
+        images: { blockImages: !allowImages },
+        defaultTools,
+        compaction: computeCompactionSettings(catalogModel),
+      };
+      writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', {
+        mode: 0o600,
+      });
+
+      const scrubbedEnv = buildScrubbedEnv(agentDir, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        scrubbedEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runDir, 'bin');
+        mkdirSync(binDir, { mode: 0o700 });
+        symlinkSync(python3Path, join(binDir, 'python'));
+        scrubbedEnv.PATH = scrubbedEnv.PATH ? `${binDir}${delimiter}${scrubbedEnv.PATH}` : binDir;
+      }
+
+      const normalizedAtFiles = normalizeAtFiles(atFiles);
+      const extensionArgs =
+        subagents === 'self' ? ['--no-extensions', '-e', subagentsEntryPath] : ['--no-extensions'];
+      const args = [
+        '-p',
+        '--mode',
+        'json',
+        '--no-session',
+        '--provider',
+        targetProvider,
+        '--model',
+        rawModelId,
+        ...(resolvedThinking ? ['--thinking', resolvedThinking] : []),
+        ...toolArgs,
+        ...extensionArgs,
+        '--no-mcp',
+        '--no-skills',
+        '--no-prompt-templates',
+        '--no-themes',
+        '--no-approve',
+        ...contextArgs,
+        ...normalizedAtFiles,
+        '--',
+        resolvedPrompt,
+      ];
+
+      spawnCmd = snapshot.pi.binary;
+      spawnArgs = args;
+      spawnEnv = scrubbedEnv;
+
+      if (sandbox === 'seatbelt') {
+        const runHomeDir = join(runDir, 'home');
+        const runTmpDir = join(runDir, 'tmp');
+        mkdirSync(runHomeDir, { mode: 0o700 });
+        mkdirSync(runTmpDir, { mode: 0o700 });
+        spawnEnv.HOME = safeRealpath(runHomeDir);
+        spawnEnv.TMPDIR = safeRealpath(runTmpDir);
+
+        const extraRwFiles = [];
+        const extraRwSubpaths = [];
+        if (authMount.mode === 'symlink' && authMount.sourceRealPath) {
+          extraRwFiles.push(authMount.sourceRealPath);
+          extraRwSubpaths.push(`${authMount.sourceRealPath}.lock`);
+        }
+
+        const profileText = buildSeatbeltProfile({
+          harness: 'pi',
+          denyRoots,
+          allowReadFiles,
+          extraRwSubpaths,
+          extraRwFiles,
+          allowRemoteNetwork: !isLocalTarget,
+          execCwd,
+          runDir,
+          piBinary: snapshot.pi.binary,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents,
+        });
+        const profilePath = join(runDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, snapshot.pi.binary, ...args];
+      }
     }
 
     child = spawn(spawnCmd, spawnArgs, {
       cwd: execCwd,
-      env: scrubbedEnv,
+      env: spawnEnv,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -1021,6 +1264,7 @@ export async function runPiTask({
       crlfDelay: Infinity,
     });
 
+    let ocStepTextParts = [];
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -1031,6 +1275,48 @@ export async function runPiTask({
         return;
       }
       if (!event || typeof event !== 'object') return;
+
+      if (targetHarness === 'opencode') {
+        const parsed = parseOpenCodeEvent(event);
+        if (!parsed) return;
+        if (parsed.kind === 'turn_start') {
+          ocStepTextParts = [];
+        } else if (parsed.kind === 'text') {
+          if (parsed.text) {
+            ocStepTextParts.push(parsed.text);
+            const joined = ocStepTextParts.join('\n').trim();
+            if (joined) {
+              lastNonEmptyText = joined;
+            }
+          }
+        } else if (parsed.kind === 'turn_end') {
+          turns += 1;
+          stopReason = parsed.stopReason || stopReason;
+          const u = parsed.usage;
+          const contextTokens = u.input + u.cacheRead + u.cacheWrite;
+          if (contextTokens > peakContextTokens) {
+            peakContextTokens = contextTokens;
+          }
+          freshInputTokens += u.input;
+          cacheReadTokens += u.cacheRead;
+          cacheWriteTokens += u.cacheWrite;
+          outputTokens += u.output;
+          costUsd += parsed.costUsd;
+          const stepText = ocStepTextParts.join('\n').trim();
+          lastAssistantText = stepText;
+          if (stepText) {
+            lastNonEmptyText = stepText;
+          }
+          if (parsed.stopReason === 'stop' || parsed.stopReason === 'end_turn') {
+            unresolvedError = false;
+          }
+        } else if (parsed.kind === 'error') {
+          eventError = parsed.message;
+          stopReason = 'error';
+          unresolvedError = true;
+        }
+        return;
+      }
 
       if (event.type === 'message_end' && event.message?.role === 'assistant') {
         seenAssistantMessageEnd = true;
@@ -1133,16 +1419,28 @@ export async function runPiTask({
       failureDetail = `failed to capture bench git diff: ${diffError}`;
     }
 
+    const resolvedActualProvider = actualProvider || targetProvider;
+    const formattedActualModel =
+      targetHarness === 'opencode'
+        ? resolvedModel
+        : resolvedActualProvider === 'magpie'
+          ? actualModel || rawModelId
+          : actualModel && !actualModel.includes('/')
+            ? `${resolvedActualProvider}/${actualModel}`
+            : actualModel || resolvedModel;
+
     const baseResult = {
       ok: !timedOut && !abortedBySignal && !failureDetail,
       mode,
+      harness: targetHarness,
       requestedModel: resolvedModel,
       requestedThinking: resolvedThinking,
-      model: actualModel || resolvedModel,
-      actualProvider: actualProvider || 'magpie',
-      actualModel: actualModel || resolvedModel,
+      model: formattedActualModel,
+      actualProvider: resolvedActualProvider,
+      actualModel: formattedActualModel,
       actualThinking: actualThinking || resolvedThinking,
-      piVersion: snapshot.pi.version || null,
+      piVersion: targetHarness === 'pi' ? snapshot.pi.version || null : null,
+      opencodeVersion: targetHarness === 'opencode' ? snapshot.opencode?.version || null : null,
       subagentsMode: subagents,
       subagentRuns,
       stopReason,
@@ -1161,21 +1459,21 @@ export async function runPiTask({
     };
 
     if (timedOut) {
-      const err = new Error(`pi task timed out after ${timeoutSec}s (model: ${resolvedModel})`);
+      const err = new Error(`${targetHarness} task timed out after ${timeoutSec}s (model: ${resolvedModel})`);
       err.code = 'ETIMEDOUT';
       err.result = baseResult;
       throw err;
     }
 
     if (abortedBySignal) {
-      const err = new Error(`pi task aborted by ${abortedBySignal}`);
+      const err = new Error(`${targetHarness} task aborted by ${abortedBySignal}`);
       err.code = 'EABORTED';
       err.result = baseResult;
       throw err;
     }
 
     if (failureDetail) {
-      const err = new Error(`pi task failed (${resolvedModel}): ${failureDetail}`);
+      const err = new Error(`${targetHarness} task failed (${resolvedModel}): ${failureDetail}`);
       err.code = diffError ? 'EDIFFFAILED' : 'EPIFAILED';
       err.exitCode = exitCode;
       err.result = baseResult;
@@ -1193,6 +1491,10 @@ export async function runPiTask({
       killProcessGroup(child.pid, 'SIGKILL');
     }
 
+    if (authLinkPathToClean) {
+      removeEphemeralFile(authLinkPathToClean);
+    }
+
     try {
       rmSync(runDir, { recursive: true, force: true });
     } catch {
@@ -1204,6 +1506,7 @@ export async function runPiTask({
 export async function runBenchMatrix({
   taskDir,
   benchKind = 'review',
+  harness,
   modelIds = [],
   concurrency = 3,
   prompt,
@@ -1229,6 +1532,7 @@ export async function runBenchMatrix({
       try {
         results[idx] = await runPiTask({
           mode: 'bench',
+          harness,
           modelId,
           taskDir,
           benchKind,

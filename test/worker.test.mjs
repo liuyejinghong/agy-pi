@@ -23,6 +23,7 @@ const savedEnv = {
   AGY_PI_AGENT_DIR: process.env.AGY_PI_AGENT_DIR,
   AGY_PI_CONFIG_DIR: process.env.AGY_PI_CONFIG_DIR,
   AGY_PI_BIN: process.env.AGY_PI_BIN,
+  AGY_OPENCODE_BIN: process.env.AGY_OPENCODE_BIN,
 };
 
 function makeTempDir(prefix) {
@@ -84,6 +85,7 @@ function setupMockEnv(mockPiScript) {
   process.env.AGY_PI_AGENT_DIR = agentDir;
   process.env.AGY_PI_CONFIG_DIR = configDir;
   process.env.AGY_PI_BIN = piBin;
+  process.env.AGY_OPENCODE_BIN = 'none';
 
   return { agentDir, configDir, piBin };
 }

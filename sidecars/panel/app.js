@@ -119,6 +119,8 @@
     statusTone: 'neutral',
     statusText: '',
     otherModelsOpen: false,
+    modelFilter: 'all', // 'all' | 'pi' | 'opencode' | 'free'
+    modelSearch: '',
     editingRolesModelId: null,
     pollTimer: null,
     workersInFlight: false,
@@ -383,20 +385,46 @@
   }
 
   // ---------- Renderers ----------
+  function isModelReady(model) {
+    if (typeof model?.ready === 'boolean') return model.ready;
+    const online = Boolean(ui.data?.gateway?.online);
+    const harnessInstalled =
+      model?.harness === 'opencode' ? Boolean(ui.data?.opencode?.installed) : Boolean(ui.data?.pi?.installed);
+    return harnessInstalled && (!model?.isLocal || online);
+  }
+
+  function formatHarnessTag(model) {
+    const h = model?.harness === 'opencode' ? 'oc' : 'pi';
+    const prov = model?.provider || 'magpie';
+    return `${h} · ${prov}`;
+  }
+
   function renderHeader(models) {
     const appEl = document.getElementById('app');
     const version = appEl?.dataset?.version || '';
     const pi = ui.data?.pi || {};
+    const oc = ui.data?.opencode || {};
     const gw = ui.data?.gateway || {};
     const online = Boolean(gw.online);
+    const anyHarness = Boolean(pi.installed || oc.installed);
     const enabledModels = models.filter((m) => m.enabled);
-    const readyCount = online ? enabledModels.length : 0;
+    const readyCount = enabledModels.filter((m) => isModelReady(m)).length;
     const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
-    const cliText = pi.installed
+    const piText = pi.installed
       ? `pi${pi.version ? ` ${pi.version}` : ''}`
       : t('piMissing');
+    const ocText = oc.installed ? `oc${oc.version ? ` ${oc.version}` : ''}` : '';
     const latency = online && gw.latencyMs != null ? ` ${gw.latencyMs}ms` : '';
-    const gwTip = `${cliText} · ${t('gatewayLabel')} (${hostPort}) · ${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}`;
+    const gwTip = [
+      piText,
+      ocText,
+      `${t('gatewayLabel')} (${hostPort})`,
+      `${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const headerOk = readyCount > 0 || online || oc.installed;
 
     return `
       <header class="panel-header">
@@ -406,8 +434,9 @@
           ${
             ui.data
               ? `<span class="gw-pill tabular-nums" title="${esc(gwTip)}">
-                  <span class="dot ${!pi.installed ? 'dot-warn' : online ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
-                  <span class="mono">${esc(cliText)}</span>
+                  <span class="dot ${!anyHarness ? 'dot-warn' : headerOk ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
+                  <span class="mono">${esc(piText)}</span>
+                  ${ocText ? `<span class="gw-sep">·</span><span class="mono">${esc(ocText)}</span>` : ''}
                   <span class="gw-sep">·</span>
                   <span>${esc(online ? `Magpie${latency}` : t('offline'))}</span>
                 </span>`
@@ -417,9 +446,9 @@
         <div class="header-actions">
           <button
             type="button"
-            class="btn btn-compact ${online ? 'tone-ok' : 'tone-err'}"
+            class="btn btn-compact ${headerOk ? 'tone-ok' : 'tone-err'}"
             data-action="test-conn"
-            ${ui.testing || !pi.installed ? 'disabled' : ''}
+            ${ui.testing || !anyHarness ? 'disabled' : ''}
           >${esc(ui.testing ? t('testing') : t('testConn'))}</button>
           <button
             type="button"
@@ -550,9 +579,12 @@
     } else {
       const meta = detail.meta || {};
       const st = detail.state || {};
+      const h = st.harness || meta.harness || 'pi';
+      const prov = st.provider || meta.provider || 'magpie';
       bodyHtml = `
         <dl class="info-grid mono">
           <dt>jobId</dt><dd>${esc(detail.jobId)}</dd>
+          <dt>harness</dt><dd>${esc(h)} · ${esc(prov)}</dd>
           <dt>cwd</dt><dd class="truncate" title="${esc(meta.cwd || st.cwd || '')}">${esc(meta.cwd || st.cwd || '—')}</dd>
           <dt>preset</dt><dd>${esc(meta.preset || st.preset || 'worker')}</dd>
           <dt>session</dt><dd>${detail.sessionExists ? `${Math.round(detail.sessionBytes / 1024)} KB` : 'expired'}</dd>
@@ -615,6 +647,7 @@
                 <span class="dot ${statusDotClass(job.effectiveStatus)}" aria-hidden="true"></span>
                 <span class="worker-title truncate" title="${esc(job.title)}">${esc(job.title)}</span>
                 <span class="pill">${esc(statusLabel)}</span>
+                <span class="pill mono harness-pill is-${esc(job.harness || 'pi')}">${esc(job.harness === 'opencode' ? 'oc' : 'pi')}</span>
                 <span class="pill mono">${esc(job.preset || 'worker')}</span>
               </div>
               <div class="worker-actions">
@@ -758,7 +791,6 @@
       return `<div class="empty-card">${esc(t('emptyNoEnabled'))}</div>`;
     }
 
-    const online = Boolean(ui.data?.gateway?.online);
     const defaultId = ui.data?.defaultReviewer || null;
     const workerId = ui.data?.defaultWorker || null;
 
@@ -766,10 +798,10 @@
       .map((m) => {
         const isDefault = m.id === defaultId || Boolean(m.isDefault);
         const isWorker = m.id === workerId || Boolean(m.isDefaultWorker);
-        const dotClass = online ? 'dot-ok' : 'dot-err';
+        const dotClass = isModelReady(m) ? 'dot-ok' : 'dot-err';
         const ctxVal = formatContextK(m.contextWindow);
         const costStr = formatCost(m.cost);
-        const free = isFreeCost(m.cost);
+        const free = Boolean(m.isFree) || isFreeCost(m.cost);
         const roles = Array.isArray(m.roles) ? m.roles : [];
         const editing = ui.editingRolesModelId === m.id;
 
@@ -795,6 +827,7 @@
               <div class="card-ident">
                 <span class="dot ${dotClass}" aria-hidden="true"></span>
                 <span class="model-name">${esc(m.name || m.id)}</span>
+                <span class="pill mono harness-pill is-${esc(m.harness || 'pi')}">${esc(formatHarnessTag(m))}</span>
                 ${isDefault ? `<span class="pill pill-badge tone-primary">${esc(t('defaultBadge'))}</span>` : ''}
                 ${isWorker ? `<span class="pill pill-badge tone-ok">${esc(t('workerBadge'))}</span>` : ''}
                 <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
@@ -839,34 +872,120 @@
   function renderOtherModels(disabledModels, enabledCount) {
     if (disabledModels.length === 0) return '';
     const isOpen = ui.otherModelsOpen || enabledCount === 0;
+    const query = ui.modelSearch.trim().toLowerCase();
 
-    const rows = disabledModels
-      .map((m) => {
-        const ctxVal = formatContextK(m.contextWindow);
-        const costStr = formatCost(m.cost);
-        const free = isFreeCost(m.cost);
+    const filtered = disabledModels.filter((m) => {
+      if (ui.modelFilter === 'pi' && m.harness !== 'pi') return false;
+      if (ui.modelFilter === 'opencode' && m.harness !== 'opencode') return false;
+      if (ui.modelFilter === 'free' && !(m.isFree || isFreeCost(m.cost))) return false;
+      if (query) {
+        const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.harness || ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
 
-        return `
-          <div class="other-model-row">
-            <div class="other-model-left">
-              <span class="other-name">${esc(m.name || m.id)}</span>
-              <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
-            </div>
-            <div class="other-model-right tabular-nums">
-              <span class="meta-num">${esc(ctxVal)}</span>
-              ${costStr ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(costStr)}</span>` : ''}
-              ${renderToggle(m)}
-            </div>
-          </div>
-        `;
-      })
-      .join('');
+    const groups = new Map();
+    for (const m of filtered) {
+      const h = m.harness || 'pi';
+      const prov = m.provider || 'magpie';
+      const key = `${h}::${prov}`;
+      if (!groups.has(key)) {
+        groups.set(key, { harness: h, provider: prov, models: [] });
+      }
+      groups.get(key).models.push(m);
+    }
+
+    const groupPriority = (g) => {
+      if (g.harness === 'pi' && g.provider === 'google-ai-ultra') return 0;
+      if (g.harness === 'opencode' && g.provider === 'opencode') return 1;
+      if (g.harness === 'pi' && g.provider === 'magpie') return 2;
+      if (g.harness === 'pi' && g.provider === 'openai-codex') return 3;
+      if (g.harness === 'pi' && g.provider === 'opencode-go') return 4;
+      return g.harness === 'pi' ? 5 : 6;
+    };
+
+    const sortedGroups = Array.from(groups.values()).sort(
+      (a, b) => groupPriority(a) - groupPriority(b) || a.provider.localeCompare(b.provider)
+    );
+
+    const groupsHtml =
+      sortedGroups.length === 0
+        ? `<div class="drawer-empty">${esc(t('noMatchingModels'))}</div>`
+        : sortedGroups
+            .map((g) => {
+              const sortedModels = [...g.models].sort((a, b) => {
+                const aFree = a.isFree || isFreeCost(a.cost) ? 0 : 1;
+                const bFree = b.isFree || isFreeCost(b.cost) ? 0 : 1;
+                if (aFree !== bFree) return aFree - bFree;
+                return String(a.name || a.id).localeCompare(String(b.name || b.id));
+              });
+              const rows = sortedModels
+                .map((m) => {
+                  const ctxVal = formatContextK(m.contextWindow);
+                  const costStr = formatCost(m.cost);
+                  const free = Boolean(m.isFree) || isFreeCost(m.cost);
+                  const displayCost = costStr || (free ? t('free') : '');
+
+                  return `
+                    <div class="other-model-row">
+                      <div class="other-model-left">
+                        <span class="other-name">${esc(m.name || m.id)}</span>
+                        <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
+                      </div>
+                      <div class="other-model-right tabular-nums">
+                        <span class="meta-num">${esc(ctxVal)}</span>
+                        ${displayCost ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(displayCost)}</span>` : ''}
+                        ${renderToggle(m)}
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('');
+
+              const hLabel = g.harness === 'opencode' ? 'OpenCode' : 'Pi';
+              return `
+                <div class="provider-group">
+                  <div class="provider-group-header">
+                    <span class="pill mono harness-pill is-${esc(g.harness)}">${esc(hLabel)}</span>
+                    <span class="provider-group-name mono">${esc(g.provider)}</span>
+                    <span class="provider-group-count tabular-nums">${esc(g.models.length)}</span>
+                  </div>
+                  <div class="other-models-list">${rows}</div>
+                </div>
+              `;
+            })
+            .join('');
+
+    const filters = [
+      { id: 'all', label: t('filterAll') },
+      { id: 'pi', label: t('filterPi') },
+      { id: 'opencode', label: t('filterOpenCode') },
+      { id: 'free', label: t('filterFree') },
+    ];
 
     return `
       <section class="other-models-card">
         <details class="pi-details" id="other-models-details" ${isOpen ? 'open' : ''}>
           <summary>${esc(t('otherModels', { count: disabledModels.length }))}</summary>
-          <div class="other-models-list">${rows}</div>
+          <div class="model-filter-bar">
+            <div class="effort-group" role="group">
+              ${filters
+                .map(
+                  (f) => `<button type="button" class="effort-btn ${ui.modelFilter === f.id ? 'active' : ''}" data-action="set-model-filter" data-filter="${esc(f.id)}">${esc(f.label)}</button>`
+                )
+                .join('')}
+            </div>
+            <input
+              type="search"
+              id="model-search-input"
+              class="model-search-input"
+              value="${esc(ui.modelSearch)}"
+              placeholder="${esc(t('searchModelsPlaceholder'))}"
+              autocomplete="off"
+            />
+          </div>
+          <div class="provider-groups-list">${groupsHtml}</div>
         </details>
       </section>
     `;
@@ -1019,6 +1138,23 @@
     }
   }
 
+  function renderPreservingSearchFocus() {
+    const active = document.activeElement;
+    const isSearch = active && active.id === 'model-search-input';
+    const selStart = isSearch ? active.selectionStart : null;
+    const selEnd = isSearch ? active.selectionEnd : null;
+    render();
+    if (isSearch) {
+      const nextInput = document.getElementById('model-search-input');
+      if (nextInput) {
+        nextInput.focus();
+        if (selStart !== null && selEnd !== null) {
+          nextInput.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+  }
+
   // ---------- Event Delegation ----------
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
@@ -1143,6 +1279,16 @@
       return;
     }
 
+    if (action === 'set-model-filter') {
+      const nextFilter = btn.getAttribute('data-filter');
+      if (nextFilter && nextFilter !== ui.modelFilter) {
+        ui.modelFilter = nextFilter;
+        ui.otherModelsOpen = true;
+        render();
+      }
+      return;
+    }
+
     if (action === 'toggle-role-editor' && id) {
       ui.editingRolesModelId = ui.editingRolesModelId === id ? null : id;
       render();
@@ -1180,6 +1326,14 @@
     if (!el) return;
     ui.showClosed = Boolean(el.checked);
     loadWorkers();
+  });
+
+  document.addEventListener('input', (e) => {
+    const el = e.target.closest('#model-search-input');
+    if (!el) return;
+    ui.modelSearch = el.value || '';
+    ui.otherModelsOpen = true;
+    renderPreservingSearchFocus();
   });
 
   document.addEventListener('submit', (e) => {

@@ -5,14 +5,15 @@ description: Dispatch, monitor, resume, verify, and reclaim containerized extern
 
 # Pi Resumable Worker Skill
 
-Use `~/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs worker ...` when the user explicitly asks to delegate a bounded engineering task to an external Magpie/Pi model as a resumable Worker.
+Use `~/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs worker ...` when the user explicitly asks to delegate a bounded engineering task to an external **Pi** (native logged-in providers or local Magpie) or **OpenCode** (`--harness opencode` / `oc:<provider>/<model>`) model as a resumable Worker.
 
 ## Core Architecture Guarantees
 
-- **File-backed resumable sessions**: Each job lives under `~/.config/agy-pi/jobs/<jobId>/` with `meta.json` (frozen launch parameters), `state.json` (single-writer supervisor telemetry), `session.jsonl` (Pi conversation history), `events.jsonl` (redacted timeline), and `diff.json` (`GIT_INDEX_FILE` tree-diff).
+- **Dual-Harness Runtime (`pi` + `opencode`)**: Supports both native `pi` models (all authenticated providers in `~/.pi/agent/models-store.json` + `models.json`, including OAuth providers via lock-safe symlinked `auth.json` and local Magpie) and `opencode` CLI (`--standalone --archived --format json` with per-job isolated `runtime/opencode.db` and isolated `runtime/opencode.json`).
+- **File-backed resumable sessions**: Each job lives under `~/.config/agy-pi/jobs/<jobId>/` with `meta.json` (frozen launch parameters including `harness`/`provider`/`opencodeSessionId`), `state.json` (single-writer supervisor telemetry), `runtime/session.jsonl` (Pi) or `runtime/opencode.db` (OpenCode), `events.jsonl` (redacted timeline), and `diff.json` (`GIT_INDEX_FILE` tree-diff).
 - **Concurrency safety**: Exclusive `O_EXCL` per-job lock (`jobs/<id>/lock`) + per-cwd lock (`cwd-locks/<sha1>.lock` for writable presets).
-- **Host-side localhost Web MCP Bridge**: When `--web auto|on` is active and whitelisted HTTP/HTTPS web/GitHub MCP servers exist in `~/.pi/agent/mcp.json`, the host supervisor expands headers once, starts an ephemeral `127.0.0.1:0` proxy with a per-run `x-agy-pi-bridge-token`, and wires `-e builtin:mcp -e builtin:tool-search` + `mcp__*`. Heavy browser/GUI MCPs (`magpie`, `blender`, `chrome-devtools`, `playwright`) are never exposed.
-- **Seatbelt hardening (macOS)**: `--sandbox seatbelt` pins outbound localhost traffic to `[gatewayPort, bridgePort]`, removes blanket Unix socket access, strips proxy env vars, and allows read-write only to `--cwd` and `jobDir`.
+- **Host-side localhost Web MCP Bridge**: When `--web auto|on` is active and whitelisted HTTP/HTTPS web/GitHub MCP servers exist in `~/.pi/agent/mcp.json`, the host supervisor expands headers once, starts an ephemeral `127.0.0.1:0` proxy with a per-run `x-agy-pi-bridge-token`, and wires it into either Pi (`-e builtin:mcp -e builtin:tool-search` + `mcp__*`) or OpenCode (inline `runtime/opencode.json` remote MCP entries while explicitly disabling all host OpenCode MCP servers). Heavy browser/GUI MCPs (`magpie`, `blender`, `chrome-devtools`, `playwright`) are never exposed.
+- **Seatbelt hardening (macOS)**: `--sandbox seatbelt` enforces filesystem isolation (`--cwd`, `jobDir/runtime/`, `--deny-root`, `--allow-read-file`). For local Magpie models it pins outbound traffic strictly to `[gatewayPort, bridgePort]` and strips proxy env vars; for direct remote providers (native Pi OAuth/API or OpenCode remote models) it preserves proxy env vars and outbound network while keeping filesystem `deny-root` enforcement intact.
 - **No short timeout caps**: Default `--timeout-sec` is `0` (unlimited). Use `--max-turns <N>` (default `40` for `worker`, `30` for `clean-room`) to bound execution at clean `turn_end` boundaries.
 
 ## CLI Reference
@@ -20,10 +21,11 @@ Use `~/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs worker ...` when the user ex
 ```bash
 AGY_PI="$HOME/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs"
 
-# 1. Start a new resumable Worker session
+# 1. Start a new resumable Worker session (Pi native, Magpie, or OpenCode harness)
 node "$AGY_PI" worker run \
   --cwd /path/to/repo \
   [--preset worker|clean-room] \
+  [--harness pi|opencode] \
   [--model <id>] \
   [--thinking <low|medium|high|xhigh|max>] \
   [--title "Short task title"] \

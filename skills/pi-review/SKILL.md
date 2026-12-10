@@ -5,9 +5,9 @@ description: Run clean-room read-only adversarial reviews and closed-book multi-
 
 # Pi Review & Benchmark Skill
 
-Use `~/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs` to invoke external Pi models through the local Magpie gateway with isolated Pi config and strictly read-only tools (`read,grep,find,ls`).
+Use `~/.gemini/config/plugins/agy-pi/bin/agy-pi.mjs` to invoke external **Pi** (local Magpie or native logged-in providers) or **OpenCode** (`--harness opencode` / `oc:<provider>/<model>`) models with isolated config and strictly read-only tools (`read,grep,find,ls`).
 
-> Isolation scope: daily `review` isolates Pi config/env and restricts tools to `read,grep,find,ls` with `sandbox=none` (it does **not** restrict readable filesystem paths or freeze a mutable worktree). Use `exec --sandbox seatbelt` when OS-level filesystem/network isolation is required.
+> Isolation scope: daily `review` isolates Pi/OpenCode config/env and restricts tools to `read,grep,find,ls` with `sandbox=none` (it does **not** restrict readable filesystem paths or freeze a mutable worktree). Use `exec --sandbox seatbelt` when OS-level filesystem/network isolation is required.
 
 ## When to Use
 
@@ -43,6 +43,7 @@ Key flags:
 ```bash
 node "$AGY_PI" review \
   [--cwd <dir>] \
+  [--harness pi|opencode] \
   [--model <id>] \
   [--thinking <low|medium|high|xhigh|max>] \
   [--prompt-file <unique-path>] \
@@ -123,8 +124,8 @@ node "$AGY_PI" exec \
 Only run `status` / `ping` when selecting a non-default model or diagnosing gateway/auth issues:
 
 ```bash
-node "$AGY_PI" status [--json]
-node "$AGY_PI" ping [--model <id>] [--json]
+node "$AGY_PI" status [--harness pi|opencode] [--json]
+node "$AGY_PI" ping [--harness pi|opencode] [--model <id>] [--json]
 node "$AGY_PI" config set-default <modelId>
 node "$AGY_PI" config set-thinking <modelId> <level>
 node "$AGY_PI" config enable|disable <modelId>

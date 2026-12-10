@@ -2,9 +2,9 @@
 
 ![Version](https://img.shields.io/badge/version-0.3.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
 
-Magpie-synced Pi model manager & Worker telemetry Sidecar panel, resumable containerized external Worker runtime, host-side localhost HTTP MCP bridge, clean-room read-only adversarial reviewer, and closed-book benchmark runner for **Google Antigravity** — with **zero external npm dependencies**.
+Dual-harness (**Pi** + **OpenCode**) model manager & Worker telemetry Sidecar panel, resumable containerized external Worker runtime, host-side localhost HTTP MCP bridge, clean-room read-only adversarial reviewer, and closed-book benchmark runner for **Google Antigravity** — with **zero external npm dependencies**.
 
-**Agy Pi** 是面向 Google Antigravity 的外部 Pi 模型管理插件：可续聊的外部 Worker 运行时 + 三标签实时遥测侧栏 + 宿主侧 localhost MCP 桥 + 洁净室只读对抗审查 + 闭卷多模型评测，纯 Node.js ESM 实现，零外部 npm 依赖，所有状态仅落在本机。
+**Agy Pi** 是面向 Google Antigravity 的双 Harness（**原生 Pi + OpenCode CLI**）外部模型与 Worker 管理插件：自动同步 Pi 全量已登录 Provider（含 OAuth、API Key 与本地 Magpie）及 OpenCode 模型目录 + 三标签实时遥测侧栏 + 宿主侧 localhost MCP 桥 + 洁净室只读对抗审查 + 跨 Harness 闭卷多模型评测，纯 Node.js ESM 实现，零外部 npm 依赖，所有状态仅落在本机。
 
 ---
 
@@ -99,12 +99,11 @@ Zero-CDN Sidecar UI in Antigravity's auxiliary pane (native light/dark theme syn
 Wraps the `pi` process in `/usr/bin/sandbox-exec -f seatbelt.sb` (macOS only):
 
 - **Filesystem**: read-write granted only to `--cwd` and `jobDir/runtime/` — never the parent `jobDir`, so `meta.json`, `state.json`, and `lock` are protected from the sandboxed process. `--deny-root <path>` adds `(deny file-read* file-write* (subpath …))`; `--allow-read-file <path>` adds literal read grants.
-- **Network**: `(deny network-outbound)`, then `allow` only `localhost:<gatewayPort>` and `localhost:<bridgePort>` (ports resolved from the Magpie `baseUrl` / `--base-url`). **Blanket Unix-socket access is disabled** (`strictSockets`), closing the proxy-daemon escape hatch.
-- **Environment**: proxy variables (`HTTP_PROXY` / `HTTPS_PROXY`) are stripped and `NO_PROXY=127.0.0.1,localhost` is forced (also when the preset has no web or `--web off`).
-
-### Credential & secret hygiene
-
-- `auth.json` is **sanitized before copy**: rotating OAuth entries (`type: oauth` or any refresh token) are dropped; on parse failure the copy is refused rather than leaking raw credentials.
+- **Network**: For local gateway models (Magpie), `(deny network-outbound)`, then `allow` only `localhost:<gatewayPort>` and `localhost:<bridgePort>` with `strictSockets` and proxy env vars stripped. For direct remote models (native Pi OAuth/API or OpenCode remote providers), filesystem `deny-root` isolation remains enforced while proxy env vars and outbound network access are preserved.
+- **Credential & secret hygiene**:
+  - For non-OAuth Pi providers (`magpie`, API keys), `auth.json` is **sanitized before copy** (`copySanitizedAuth` drops rotating OAuth entries); on parse failure the copy is refused.
+  - For OAuth Pi providers (e.g. subscription OAuth with DPoP/refresh tokens), `agent/auth.json` is mounted as a **symlink** to `~/.pi/agent/auth.json` so Pi's `proper-lockfile` locking and in-place writes safely refresh tokens without losing rotated refresh tokens; cleanup unlinks only the symlink.
+  - OpenCode runs use per-job isolated `OPENCODE_DB` (`runtime/opencode.db`) and ephemeral `OPENCODE_CONFIG` (`runtime/opencode.json`, deleted in `finally`) that disables all host MCP servers and injects only the run's localhost `mcp-bridge` and preset permissions.
 - `models.json` is copied `0600`; `--base-url` rewrites `providers.magpie.baseUrl` in the **copy only**.
 - Only an allowlisted env set (`PATH`, `HOME`, `LANG`, …) reaches the child; `images.blockImages` unless `--allow-images`.
 - Redaction is applied to `events.jsonl`, job titles, and prompt previews (bearer / basic tokens, `sk-…`, `gh?_…`, `AIza…`, `xox…`, `AKIA…`, and `key=value` secrets).
@@ -115,9 +114,9 @@ Wraps the `pi` process in `/usr/bin/sandbox-exec -f seatbelt.sb` (macOS only):
 ## Prerequisites / 前置条件
 
 1. **Node.js 22+**
-2. **`pi` CLI** — resolved via `AGY_PI_BIN`, then `~/.local/bin/pi`, then `PATH` (error: `pi binary not found. Install pi or set AGY_PI_BIN.`).
-3. **Local Magpie gateway** with `~/.pi/agent/models.json` (provider `magpie`) and `~/.pi/agent/auth.json` configured. Gateway host / port are parsed from `providers.magpie.baseUrl`.
-4. *(Optional)* macOS for `--sandbox seatbelt`; `pi-subagents-lite` installed under `~/.pi/agent/npm/` for `--subagents self`.
+2. **`pi` CLI** *(for Pi harness)* — resolved via `AGY_PI_BIN`, then `~/.local/bin/pi`, then `PATH`. Automatically discovers all authenticated providers from `~/.pi/agent/models-store.json`, `auth.json`, and `models.json` (including local Magpie gateway if configured).
+3. **`opencode` CLI** *(optional, for OpenCode harness)* — resolved via `AGY_OPENCODE_BIN`, then `~/.opencode/bin/opencode`, then `PATH`. Automatically discovers available models via `opencode api --standalone GET /api/model` (cached with stat signatures).
+4. *(Optional)* macOS for `--sandbox seatbelt`; `pi-subagents-lite` installed under `~/.pi/agent/npm/` for Pi `--subagents self`.
 
 ---
 

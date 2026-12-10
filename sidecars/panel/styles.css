@@ -1125,3 +1125,80 @@ details.pi-details > summary:hover {
 .usage-table tr:last-child td {
   border-bottom: none;
 }
+
+/* Dual-harness pills & grouped catalog filter */
+.harness-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border: 1px solid var(--pi-border);
+  background: var(--pi-secondary);
+  color: var(--pi-fg-muted);
+}
+
+.harness-pill.is-opencode {
+  color: var(--pi-primary);
+  border-color: color-mix(in srgb, var(--pi-primary) 35%, transparent);
+  background: color-mix(in srgb, var(--pi-primary) 11%, transparent);
+}
+
+.model-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 8px 4px 8px;
+  border-top: 1px solid var(--pi-border);
+}
+
+.model-search-input {
+  flex: 1 1 120px;
+  min-width: 110px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--pi-border);
+  background: var(--pi-bg);
+  color: var(--pi-fg);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.model-search-input:focus {
+  outline: none;
+  border-color: var(--pi-primary);
+}
+
+.provider-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 2px 0;
+}
+
+.provider-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.provider-group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 3px 8px;
+  background: color-mix(in srgb, var(--pi-fg) 3%, transparent);
+  border-top: 1px solid var(--pi-border);
+  border-bottom: 1px solid var(--pi-border);
+  font-size: 11px;
+}
+
+.provider-group-name {
+  font-weight: 600;
+  color: var(--pi-fg);
+}
+
+.provider-group-count {
+  margin-left: auto;
+  color: var(--pi-fg-muted);
+  font-size: 10.5px;
+}

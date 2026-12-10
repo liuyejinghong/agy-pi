@@ -106,6 +106,7 @@ describe('core/catalog.mjs', () => {
       AGY_PI_AGENT_DIR: process.env.AGY_PI_AGENT_DIR,
       AGY_PI_CONFIG_DIR: process.env.AGY_PI_CONFIG_DIR,
       AGY_PI_BIN: process.env.AGY_PI_BIN,
+      AGY_OPENCODE_BIN: process.env.AGY_OPENCODE_BIN,
     };
 
     rootDir = mkdtempSync(join(tmpdir(), 'agy-pi-catalog-test-'));
@@ -124,6 +125,7 @@ describe('core/catalog.mjs', () => {
     process.env.AGY_PI_AGENT_DIR = agentDir;
     process.env.AGY_PI_CONFIG_DIR = configDir;
     process.env.AGY_PI_BIN = fakeBin;
+    process.env.AGY_OPENCODE_BIN = 'none';
   });
 
   afterEach(() => {

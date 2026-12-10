@@ -16,15 +16,15 @@ import {
 import { runBenchMatrix, runPiTask } from '../core/runner.mjs';
 import { runWorkerTask } from '../core/worker.mjs';
 
-const USAGE = `agy-pi - Clean-room Magpie Pi reviewer, benchmark runner, and resumable Worker runtime
+const USAGE = `agy-pi - Clean-room dual-harness (Pi + OpenCode) reviewer, benchmark runner, and resumable Worker runtime
 
 Usage:
-  agy-pi status [--json]
-  agy-pi ping [--model <id>] [--thinking <lv>] [--timeout-sec <n>] [--json]
-  agy-pi review [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n|0|none>] [--json] [prompt]
-  agy-pi exec --cwd <dir> [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n|0|none>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
-  agy-pi bench --task-dir <dir> [--bench-kind review|edit] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n|0|none>] [--json] [prompt]
-  agy-pi worker run --cwd <dir> [--preset worker|clean-room] [--model <id>] [--thinking <lv>] [--title <text>] [--allow-write <glob>...] [--verify <cmd>] [--web auto|on|off] [--mcp <name1,name2>] [--skill <name|path>...] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--allow-images] [--json] [prompt]
+  agy-pi status [--harness pi|opencode] [--json]
+  agy-pi ping [--harness pi|opencode] [--model <id>] [--thinking <lv>] [--timeout-sec <n>] [--json]
+  agy-pi review [--harness pi|opencode] [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n|0|none>] [--json] [prompt]
+  agy-pi exec --cwd <dir> [--harness pi|opencode] [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n|0|none>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
+  agy-pi bench --task-dir <dir> [--bench-kind review|edit] [--harness pi|opencode] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n|0|none>] [--json] [prompt]
+  agy-pi worker run --cwd <dir> [--preset worker|clean-room] [--harness pi|opencode] [--model <id>] [--thinking <lv>] [--title <text>] [--allow-write <glob>...] [--verify <cmd>] [--web auto|on|off] [--mcp <name1,name2>] [--skill <name|path>...] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--allow-images] [--json] [prompt]
   agy-pi worker resume <jobId> [--verify <cmd>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--json] [prompt]
   agy-pi worker status [<jobId>] [--all] [--json]
   agy-pi worker diff <jobId> [--json]
@@ -140,60 +140,88 @@ function formatContext(ctx) {
   return String(ctx);
 }
 
-function formatStatusText(state) {
+function formatStatusText(state, { harnessFilter = null } = {}) {
   const lines = [];
   const piLine = state.pi.installed
     ? `${state.pi.binary} (v${state.pi.version || 'unknown'})`
+    : 'not installed';
+  const ocLine = state.opencode?.installed
+    ? `${state.opencode.binary} (v${state.opencode.version || 'unknown'})`
     : 'not installed';
   const gwLine = state.gateway.online
     ? `online (${state.gateway.host}:${state.gateway.port}, ${state.gateway.latencyMs}ms)`
     : `offline (${state.gateway.host}:${state.gateway.port}, ${state.gateway.error || 'unreachable'})`;
 
   lines.push(`Pi:       ${piLine}`);
+  lines.push(`OpenCode: ${ocLine}`);
   lines.push(`Gateway:  ${gwLine}`);
   lines.push(`Reviewer: ${state.defaultReviewer || '(none)'}`);
   lines.push(`Worker:   ${state.defaultWorker || '(none)'}`);
   lines.push(`Test:     ${state.testModel || '(none)'}`);
   lines.push('');
 
-  const enabled = state.models.filter((m) => m.enabled);
-  const disabled = state.models.filter((m) => !m.enabled);
+  const scopedModels = harnessFilter
+    ? state.models.filter((m) => m.harness === harnessFilter)
+    : state.models;
+  const enabled = scopedModels.filter((m) => m.enabled);
+  const disabled = scopedModels.filter((m) => !m.enabled);
 
   lines.push(`Enabled models (${enabled.length}):`);
   if (enabled.length === 0) {
     lines.push('  (none)');
   } else {
     for (const m of enabled) {
-      const badge = m.isDefault ? ' [default]' : '';
+      const badge = m.isDefault ? ' [reviewer]' : '';
+      const workerBadge = m.isDefaultWorker ? ' [worker]' : '';
       const freeBadge = m.isFree ? ' [free]' : '';
+      const harnessTag = `[${m.harness}/${m.provider}]`;
       const roles = m.roles.length ? ` roles=[${m.roles.join(', ')}]` : '';
       lines.push(
-        `  - ${m.id}${badge}${freeBadge} | ctx=${formatContext(m.contextWindow)} | thinking=${m.effectiveThinking || 'none'}${roles}`
+        `  - ${m.id} ${harnessTag}${badge}${workerBadge}${freeBadge} | ctx=${formatContext(m.contextWindow)} | thinking=${m.effectiveThinking || 'none'}${roles}`
       );
     }
   }
-  lines.push(`Other Magpie models: ${disabled.length}`);
+
+  const groupCounts = new Map();
+  for (const m of disabled) {
+    const key = `${m.harness}/${m.provider}`;
+    groupCounts.set(key, (groupCounts.get(key) || 0) + 1);
+  }
+  const groupSummary = Array.from(groupCounts.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, n]) => `${k}=${n}`)
+    .join(', ');
+  lines.push(
+    `Other available models: ${disabled.length}${groupSummary ? ` (${groupSummary})` : ''}`
+  );
   return lines.join('\n');
 }
 
 async function cmdStatus(argv) {
-  const { opts } = parseArgs(argv, { boolFlags: ['json', 'help'] });
+  const { opts } = parseArgs(argv, { valueFlags: ['harness'], boolFlags: ['json', 'help'] });
   if (opts.help) {
     process.stdout.write(USAGE);
     return 0;
   }
-  const state = await getFullState({ force: true });
+  const harnessFilter = opts.harness ? String(opts.harness).trim().toLowerCase() : null;
+  if (harnessFilter && !['pi', 'opencode'].includes(harnessFilter)) {
+    throw new Error(`Invalid --harness "${opts.harness}". Expected "pi" or "opencode".`);
+  }
+  const state = await getFullState({ force: true, refreshOpenCode: true });
   if (opts.json) {
-    process.stdout.write(JSON.stringify(state, null, 2) + '\n');
+    const output = harnessFilter
+      ? { ...state, models: state.models.filter((m) => m.harness === harnessFilter) }
+      : state;
+    process.stdout.write(JSON.stringify(output, null, 2) + '\n');
   } else {
-    process.stdout.write(formatStatusText(state) + '\n');
+    process.stdout.write(formatStatusText(state, { harnessFilter }) + '\n');
   }
   return 0;
 }
 
 async function cmdPing(argv) {
   const { opts } = parseArgs(argv, {
-    valueFlags: ['model', 'thinking', 'timeout-sec'],
+    valueFlags: ['harness', 'model', 'thinking', 'timeout-sec'],
     boolFlags: ['json', 'help'],
   });
   if (opts.help) {
@@ -203,6 +231,7 @@ async function cmdPing(argv) {
   const timeoutSec = parsePositiveNumber(opts['timeout-sec'], 'timeout-sec') ?? 45;
   const result = await runPiTask({
     mode: 'ping',
+    harness: opts.harness,
     modelId: opts.model,
     thinking: opts.thinking,
     timeoutSec,
@@ -211,7 +240,7 @@ async function cmdPing(argv) {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   } else {
     process.stdout.write(
-      `OK ${result.actualModel} (${result.actualThinking || 'none'}) | ${result.durationMs}ms | $${result.costUsd} | ${result.finalText}\n`
+      `OK [${result.harness}] ${result.actualModel} (${result.actualThinking || 'none'}) | ${result.durationMs}ms | $${result.costUsd} | ${result.finalText}\n`
     );
   }
   return 0;
@@ -219,7 +248,7 @@ async function cmdPing(argv) {
 
 async function cmdReview(argv) {
   const { opts, positionals } = parseArgs(argv, {
-    valueFlags: ['model', 'thinking', 'prompt-file', 'cwd', 'timeout-sec'],
+    valueFlags: ['harness', 'model', 'thinking', 'prompt-file', 'cwd', 'timeout-sec'],
     multiValueFlags: ['at'],
     boolFlags: ['no-context-files', 'allow-images', 'json', 'help'],
   });
@@ -236,6 +265,7 @@ async function cmdReview(argv) {
   const timeoutSec = parseTimeoutSec(opts['timeout-sec'], 'timeout-sec') ?? 0;
   const result = await runPiTask({
     mode: 'review',
+    harness: opts.harness,
     modelId: opts.model,
     thinking: opts.thinking,
     prompt,
@@ -251,7 +281,7 @@ async function cmdReview(argv) {
   } else {
     process.stdout.write(`${result.finalText}\n`);
     process.stderr.write(
-      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} freshIn=${result.freshInputTokens} cacheRead=${result.cacheReadTokens} compactions=${result.compactions} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+      `[agy-pi] harness=${result.harness} model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} freshIn=${result.freshInputTokens} cacheRead=${result.cacheReadTokens} compactions=${result.compactions} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
     );
   }
   return 0;
@@ -260,6 +290,7 @@ async function cmdReview(argv) {
 async function cmdExec(argv) {
   const { opts, positionals } = parseArgs(argv, {
     valueFlags: [
+      'harness',
       'model',
       'thinking',
       'cwd',
@@ -292,6 +323,7 @@ async function cmdExec(argv) {
 
   const result = await runPiTask({
     mode: 'exec',
+    harness: opts.harness,
     modelId: opts.model,
     thinking: opts.thinking,
     prompt,
@@ -312,7 +344,7 @@ async function cmdExec(argv) {
   } else {
     process.stdout.write(`${result.finalText}\n`);
     process.stderr.write(
-      `[agy-pi] model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} freshIn=${result.freshInputTokens} cacheRead=${result.cacheReadTokens} compactions=${result.compactions} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+      `[agy-pi] harness=${result.harness} model=${result.actualModel} thinking=${result.actualThinking || 'none'} turns=${result.turns} peakCtx=${result.peakContextTokens} freshIn=${result.freshInputTokens} cacheRead=${result.cacheReadTokens} compactions=${result.compactions} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
     );
   }
   return 0;
@@ -320,7 +352,15 @@ async function cmdExec(argv) {
 
 async function cmdBench(argv) {
   const { opts, positionals } = parseArgs(argv, {
-    valueFlags: ['task-dir', 'bench-kind', 'models', 'concurrency', 'prompt-file', 'timeout-sec'],
+    valueFlags: [
+      'task-dir',
+      'bench-kind',
+      'harness',
+      'models',
+      'concurrency',
+      'prompt-file',
+      'timeout-sec',
+    ],
     boolFlags: ['context-files', 'json', 'help'],
   });
   if (opts.help) {
@@ -343,7 +383,10 @@ async function cmdBench(argv) {
   const modelsArg = opts.models || 'all-enabled';
   if (modelsArg === 'all-enabled') {
     const snap = getCatalogSnapshot({ force: true });
-    modelIds = snap.models.filter((m) => m.enabled).map((m) => m.id);
+    const harnessFilter = opts.harness ? String(opts.harness).trim().toLowerCase() : null;
+    modelIds = snap.models
+      .filter((m) => m.enabled && (!harnessFilter || m.harness === harnessFilter))
+      .map((m) => m.id);
     if (modelIds.length === 0) {
       throw new Error('No enabled models found for --models all-enabled.');
     }
@@ -363,6 +406,7 @@ async function cmdBench(argv) {
   const results = await runBenchMatrix({
     taskDir,
     benchKind,
+    harness: opts.harness,
     modelIds,
     concurrency,
     prompt,
@@ -426,6 +470,7 @@ async function cmdWorker(argv) {
         valueFlags: [
           'cwd',
           'preset',
+          'harness',
           'model',
           'thinking',
           'title',
@@ -466,6 +511,7 @@ async function cmdWorker(argv) {
         action: 'run',
         cwd: opts.cwd,
         preset: opts.preset || 'worker',
+        harness: opts.harness,
         modelId: opts.model,
         thinking: opts.thinking,
         title: opts.title,
@@ -490,7 +536,7 @@ async function cmdWorker(argv) {
       } else {
         process.stdout.write(`${result.finalText}\n`);
         process.stderr.write(
-          `[agy-pi worker] job=${result.jobId} status=${result.status} model=${result.actualModel} turns=${result.turns} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
+          `[agy-pi worker] job=${result.jobId} harness=${result.harness} status=${result.status} model=${result.actualModel} turns=${result.turns} cost=$${result.costUsd} duration=${result.durationMs}ms\n`
         );
       }
       return 0;
@@ -555,7 +601,7 @@ async function cmdWorker(argv) {
             [
               `Job:    ${detail.jobId} (${detail.effectiveStatus})`,
               `Title:  ${detail.state.title || detail.jobId}`,
-              `Model:  ${detail.state.model || 'unknown'} | Preset: ${detail.state.preset || 'worker'}`,
+              `Model:  ${detail.state.model || 'unknown'} | Harness: ${detail.state.harness || detail.meta?.harness || 'pi'} | Preset: ${detail.state.preset || 'worker'}`,
               `CWD:    ${detail.state.cwd || '-'}`,
               `Turns:  ${tel.turns || 0} | Cost: $${tel.costUsd || 0} | Cache: ${tel.cacheHitRate !== null && tel.cacheHitRate !== undefined ? Math.round(tel.cacheHitRate * 100) + '%' : '-'} | Speed: ${tel.tokPerSec ? tel.tokPerSec + ' tok/s' : '-'}`,
               detail.state.lastError ? `Error:  ${detail.state.lastError}` : null,
@@ -576,7 +622,7 @@ async function cmdWorker(argv) {
         for (const j of listed.jobs) {
           const tel = j.telemetry || {};
           process.stdout.write(
-            `${j.jobId} | ${j.effectiveStatus.padEnd(9)} | ${j.model || '-'} | turns=${tel.turns || 0} | $${tel.costUsd || 0} | ${j.title}\n`
+            `${j.jobId} | ${j.effectiveStatus.padEnd(9)} | ${(j.harness || 'pi').padEnd(8)} | ${j.model || '-'} | turns=${tel.turns || 0} | $${tel.costUsd || 0} | ${j.title}\n`
           );
         }
       }

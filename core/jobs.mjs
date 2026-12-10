@@ -6,6 +6,7 @@ import {
   closeSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -68,6 +69,43 @@ export function resolveSessionPath(jobDir) {
   const legacyPath = join(jobDir, 'session.jsonl');
   if (existsSync(legacyPath)) return legacyPath;
   return runtimePath;
+}
+
+export function resolveOpenCodeDbPath(jobDir) {
+  return join(jobDir, 'runtime', 'opencode.db');
+}
+
+function inspectJobSession(jobDir, meta, state) {
+  const harness = state?.harness || meta?.harness || 'pi';
+  if (harness === 'opencode') {
+    const dbPath = resolveOpenCodeDbPath(jobDir);
+    const hasSessionId = Boolean(state?.opencodeSessionId || meta?.opencodeSessionId);
+    try {
+      const st = statSync(dbPath);
+      const exists = st.isFile() && st.size > 0 && hasSessionId;
+      let bytes = st.size;
+      for (const suffix of ['-wal', '-shm']) {
+        try {
+          bytes += statSync(`${dbPath}${suffix}`).size;
+        } catch {
+          // ignore
+        }
+      }
+      return { sessionExists: exists, sessionBytes: bytes };
+    } catch {
+      return { sessionExists: false, sessionBytes: 0 };
+    }
+  }
+  const sessionPath = resolveSessionPath(jobDir);
+  try {
+    const st = statSync(sessionPath);
+    return {
+      sessionExists: st.isFile() && st.size > 0,
+      sessionBytes: st.size,
+    };
+  } catch {
+    return { sessionExists: false, sessionBytes: 0 };
+  }
 }
 
 export function generateJobId(now = new Date()) {
@@ -909,20 +947,13 @@ export function listJobs({
     }
     sigParts.push(`${jobId}:${effectiveStatus}:${stateSig}`);
 
-    const sessionPath = resolveSessionPath(jobDir);
-    let sessionBytes = 0;
-    let sessionExists = false;
-    try {
-      const st = statSync(sessionPath);
-      sessionExists = st.isFile() && st.size > 0;
-      sessionBytes = st.size;
-    } catch {
-      // no session
-    }
+    const { sessionExists, sessionBytes } = inspectJobSession(jobDir, meta, state);
 
     jobs.push({
       jobId,
       title: state.title || meta.title || jobId,
+      harness: state.harness || meta.harness || 'pi',
+      provider: state.provider || meta.provider || 'magpie',
       preset: state.preset || meta.preset || 'worker',
       model: state.model || meta.model || null,
       thinking: state.thinking || meta.thinking || null,
@@ -990,16 +1021,7 @@ export function readJobDetail(jobId, { tailEvents = 40 } = {}) {
   const effectiveStatus = computeEffectiveStatus(state, lockData);
   const diff = readJsonSafe(join(jobDir, 'diff.json'), null);
 
-  const sessionPath = resolveSessionPath(jobDir);
-  let sessionExists = false;
-  let sessionBytes = 0;
-  try {
-    const st = statSync(sessionPath);
-    sessionExists = st.isFile() && st.size > 0;
-    sessionBytes = st.size;
-  } catch {
-    // ignore
-  }
+  const { sessionExists, sessionBytes } = inspectJobSession(jobDir, meta, state);
 
   const recentEvents = [];
   const eventsPath = join(jobDir, 'events.jsonl');
@@ -1153,6 +1175,10 @@ export function closeJob(jobId, { force = false } = {}) {
     const hotFiles = [
       join(jobDir, 'runtime', 'session.jsonl'),
       join(jobDir, 'session.jsonl'),
+      join(jobDir, 'runtime', 'opencode.db'),
+      join(jobDir, 'runtime', 'opencode.db-wal'),
+      join(jobDir, 'runtime', 'opencode.db-shm'),
+      join(jobDir, 'runtime', 'opencode.json'),
       join(jobDir, 'events.jsonl'),
       join(jobDir, 'runtime', 'agent', 'auth.json'),
       join(jobDir, 'runtime', 'agent', 'mcp.json'),
@@ -1162,9 +1188,11 @@ export function closeJob(jobId, { force = false } = {}) {
     let reclaimedBytes = 0;
     for (const filePath of hotFiles) {
       try {
-        const st = statSync(filePath);
-        reclaimedBytes += st.size;
-        rmSync(filePath, { force: true });
+        const lst = lstatSync(filePath);
+        if (!lst.isSymbolicLink()) {
+          reclaimedBytes += lst.size;
+        }
+        unlinkSync(filePath);
       } catch {
         // not present
       }

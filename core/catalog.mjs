@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -17,7 +18,17 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
+import {
+  getOpenCodeCatalogSignature,
+  isLoopbackUrl,
+  isOpenCodeModelId,
+  loadOpenCodeCatalog,
+  OPENCODE_ID_PREFIX,
+  parseOpenCodeModelId,
+} from './opencode.mjs';
+
 export const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+const EXTENDED_THINKING_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:3425/v1';
 const DEFAULT_GATEWAY_HOST = '127.0.0.1';
@@ -58,8 +69,11 @@ function isExecutableFile(filePath) {
 }
 
 function resolvePiBinary() {
-  const envBin = process.env.AGY_PI_BIN;
-  if (envBin) {
+  if (Object.prototype.hasOwnProperty.call(process.env, 'AGY_PI_BIN')) {
+    const envBin = String(process.env.AGY_PI_BIN || '').trim();
+    if (!envBin || ['none', 'off', '0', 'false'].includes(envBin.toLowerCase())) {
+      return null;
+    }
     return isExecutableFile(envBin) ? envBin : null;
   }
 
@@ -116,7 +130,7 @@ function parseGatewayUrl(baseUrl) {
 function deriveSupportedLevels(modelDef) {
   const map = modelDef?.thinkingLevelMap;
   if (map && typeof map === 'object') {
-    return THINKING_LEVELS.filter((lv) => Boolean(map[lv]));
+    return EXTENDED_THINKING_LEVELS.filter((lv) => Boolean(map[lv]));
   }
   if (modelDef?.reasoning === true) {
     return [...THINKING_LEVELS];
@@ -170,6 +184,168 @@ function safeReadJson(filePath) {
   }
 }
 
+export function readPiAuthTypes(piAgentDir = resolvePiAgentDir()) {
+  const authPath = join(piAgentDir, 'auth.json');
+  const raw = safeReadJson(authPath);
+  const map = new Map();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return map;
+  }
+  for (const [provider, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const isOAuth =
+      entry.type === 'oauth' ||
+      typeof entry.refresh === 'string' ||
+      typeof entry.refresh_token === 'string' ||
+      typeof entry.refreshToken === 'string';
+    if (isOAuth) {
+      map.set(provider, 'oauth');
+    } else if (entry.type === 'api_key' || typeof entry.key === 'string' || typeof entry.apiKey === 'string') {
+      map.set(provider, 'api_key');
+    } else {
+      map.set(provider, 'stored');
+    }
+  }
+  return map;
+}
+
+function isPiChatModel(m) {
+  if (!m || typeof m !== 'object') return false;
+  if (typeof m.id !== 'string' || !m.id.trim()) return false;
+  if (m.api === 'typesafe-system-one') return false;
+  if (typeof m.type === 'string' && m.type !== 'chat') return false;
+  return true;
+}
+
+function readBundledPiProviderModels(piAgentDir, version, providerId) {
+  if (!version || !providerId) return [];
+  const dataPath = join(
+    piAgentDir,
+    'install',
+    'releases',
+    version,
+    'node_modules',
+    '@earendil-works',
+    'pi-ai',
+    'dist',
+    'providers',
+    'data',
+    `${providerId}.json`
+  );
+  if (!existsSync(dataPath)) return [];
+  const data = safeReadJson(dataPath);
+  if (!data || typeof data !== 'object') return [];
+  const models = [];
+  for (const [api, bucket] of Object.entries(data)) {
+    if (api === 'typesafe-system-one' || !bucket || typeof bucket !== 'object') continue;
+    for (const [key, def] of Object.entries(bucket)) {
+      if (!def || typeof def !== 'object') continue;
+      if (key.startsWith('classifier:') || key.startsWith('image:')) continue;
+      const rawId = key.startsWith('chat:') ? key.slice('chat:'.length) : def.id || key;
+      if (!rawId) continue;
+      models.push({ ...def, id: rawId, api });
+    }
+  }
+  return models;
+}
+
+function collectPiCatalogModels({ piAgentDir, version, modelsJson, modelsStoreJson, authTypes }) {
+  const rawEntries = [];
+  const seenIds = new Set();
+
+  const pushEntry = ({ provider, modelDef, providerBaseUrl }) => {
+    if (!isPiChatModel(modelDef)) return;
+    const rawModelId = modelDef.id.trim();
+    const id = provider === 'magpie' ? rawModelId : `${provider}/${rawModelId}`;
+    if (seenIds.has(id)) return;
+    seenIds.add(id);
+
+    const channel =
+      provider === 'magpie'
+        ? rawModelId.includes('/')
+          ? rawModelId.split('/')[0]
+          : 'magpie'
+        : provider;
+    const effectiveBaseUrl =
+      (typeof modelDef.baseUrl === 'string' && modelDef.baseUrl.trim()) ||
+      (typeof providerBaseUrl === 'string' && providerBaseUrl.trim()) ||
+      null;
+    const isLocal = provider === 'magpie' ? isLoopbackUrl(effectiveBaseUrl || DEFAULT_BASE_URL) : isLoopbackUrl(effectiveBaseUrl);
+    const authType = authTypes.get(provider) || (provider === 'magpie' ? 'api_key' : 'none');
+
+    rawEntries.push({
+      id,
+      rawModelId,
+      harness: 'pi',
+      provider,
+      channel,
+      name: typeof modelDef.name === 'string' && modelDef.name.trim() ? modelDef.name : rawModelId,
+      contextWindow: typeof modelDef.contextWindow === 'number' ? modelDef.contextWindow : null,
+      maxTokens: typeof modelDef.maxTokens === 'number' ? modelDef.maxTokens : null,
+      cost: normalizeCost(modelDef.cost),
+      isFree: isFreeCost(normalizeCost(modelDef.cost)),
+      supportedLevels: deriveSupportedLevels(modelDef),
+      baseUrl: effectiveBaseUrl,
+      isLocal,
+      authType,
+    });
+  };
+
+  // 1. models.json providers (magpie first for backward-compatible ordering)
+  const providersMap =
+    modelsJson?.providers && typeof modelsJson.providers === 'object' ? modelsJson.providers : {};
+  const providerOrder = Object.keys(providersMap).sort((a, b) => {
+    if (a === 'magpie') return -1;
+    if (b === 'magpie') return 1;
+    return a.localeCompare(b);
+  });
+
+  for (const providerKey of providerOrder) {
+    const prov = providersMap[providerKey];
+    if (!prov || typeof prov !== 'object') continue;
+    if (Array.isArray(prov.models)) {
+      for (const m of prov.models) {
+        pushEntry({ provider: providerKey, modelDef: m, providerBaseUrl: prov.baseUrl });
+      }
+    }
+  }
+
+  // 2. models-store.json providers (dynamically synced native Pi catalogs for authenticated providers)
+  const storeObj =
+    modelsStoreJson && typeof modelsStoreJson === 'object' && !Array.isArray(modelsStoreJson)
+      ? modelsStoreJson
+      : {};
+  const coveredStoreProviders = new Set();
+  for (const providerKey of Object.keys(storeObj).sort()) {
+    const hasAuth = authTypes.has(providerKey);
+    const inModelsJson = Object.prototype.hasOwnProperty.call(providersMap, providerKey);
+    if (!hasAuth && !inModelsJson) continue;
+    const bucket = storeObj[providerKey];
+    const list = Array.isArray(bucket?.models) ? bucket.models : [];
+    if (list.length > 0) {
+      coveredStoreProviders.add(providerKey);
+    }
+    const provBaseUrl = providersMap[providerKey]?.baseUrl || null;
+    for (const m of list) {
+      pushEntry({ provider: providerKey, modelDef: m, providerBaseUrl: provBaseUrl });
+    }
+  }
+
+  // 3. Fallback to bundled Pi provider data for authenticated providers not yet in models-store.json
+  for (const providerKey of Array.from(authTypes.keys()).sort()) {
+    if (providerKey === 'magpie' || coveredStoreProviders.has(providerKey)) continue;
+    const existingForProvider = rawEntries.some((e) => e.provider === providerKey);
+    if (existingForProvider) continue;
+    const bundled = readBundledPiProviderModels(piAgentDir, version, providerKey);
+    const provBaseUrl = providersMap[providerKey]?.baseUrl || null;
+    for (const m of bundled) {
+      pushEntry({ provider: providerKey, modelDef: m, providerBaseUrl: provBaseUrl });
+    }
+  }
+
+  return rawEntries;
+}
+
 function readRawProfiles(profilesPath) {
   const parsed = safeReadJson(profilesPath);
   if (!parsed || typeof parsed !== 'object') {
@@ -187,61 +363,70 @@ function readRawProfiles(profilesPath) {
   };
 }
 
-export function getCatalogSnapshot({ force = false } = {}) {
+export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = {}) {
   const piAgentDir = resolvePiAgentDir();
+  const configDir = resolveConfigDir();
   const profilesPath = resolveProfilesPath();
   const modelsPath = join(piAgentDir, 'models.json');
+  const modelsStorePath = join(piAgentDir, 'models-store.json');
+  const authPath = join(piAgentDir, 'auth.json');
   const versionPath = join(piAgentDir, 'install', 'current-version');
 
   const modelsSig = statSignature(modelsPath);
+  const modelsStoreSig = statSignature(modelsStorePath);
+  const authSig = statSignature(authPath);
   const profilesSig = statSignature(profilesPath);
   const versionSig = statSignature(versionPath);
   const binEnv = process.env.AGY_PI_BIN || '';
-  const cacheKey = `${piAgentDir}|${profilesPath}|${binEnv}|${modelsSig}|${profilesSig}|${versionSig}`;
+  const ocSig = getOpenCodeCatalogSignature();
+  const cacheKey = `${piAgentDir}|${profilesPath}|${binEnv}|${modelsSig}|${modelsStoreSig}|${authSig}|${profilesSig}|${versionSig}|${ocSig}`;
 
-  if (!force && snapshotCache && snapshotCache.cacheKey === cacheKey) {
+  if (!force && !refreshOpenCode && snapshotCache && snapshotCache.cacheKey === cacheKey) {
     return snapshotCache.snapshot;
   }
 
+  const binary = resolvePiBinary();
+  const version = readPiVersion(piAgentDir);
+
   const modelsJson = safeReadJson(modelsPath);
+  const modelsStoreJson = safeReadJson(modelsStorePath);
+  const authTypes = readPiAuthTypes(piAgentDir);
   const magpieProvider = modelsJson?.providers?.magpie;
   const { baseUrl, gatewayHost, gatewayPort } = parseGatewayUrl(magpieProvider?.baseUrl);
-  const rawModels = Array.isArray(magpieProvider?.models) ? magpieProvider.models : [];
+
+  const piRawModels = collectPiCatalogModels({
+    piAgentDir,
+    version,
+    modelsJson,
+    modelsStoreJson,
+    authTypes,
+  });
+
+  const ocCatalog = loadOpenCodeCatalog({ configDir, force: refreshOpenCode });
+  const combinedRaw = [...piRawModels, ...ocCatalog.models];
 
   const profiles = readRawProfiles(profilesPath);
 
-  const models = rawModels
-    .filter((m) => m && typeof m.id === 'string' && m.id.trim().length > 0)
-    .map((m) => {
-      const id = m.id;
-      const channel = id.includes('/') ? id.split('/')[0] : 'magpie';
-      const supportedLevels = deriveSupportedLevels(m);
-      const cost = normalizeCost(m.cost);
-      const free = isFreeCost(cost);
-      const profileEntry =
-        profiles.models[id] && typeof profiles.models[id] === 'object' ? profiles.models[id] : {};
-      const enabled = Boolean(profileEntry.enabled);
-      const configuredThinking =
-        typeof profileEntry.thinking === 'string' ? profileEntry.thinking : null;
-      const effectiveThinking = computeEffectiveThinking(configuredThinking, supportedLevels);
-      const roles = normalizeRoles(profileEntry.roles);
+  const models = combinedRaw.map((m) => {
+    const profileEntry =
+      profiles.models[m.id] && typeof profiles.models[m.id] === 'object'
+        ? profiles.models[m.id]
+        : {};
+    const enabled = Boolean(profileEntry.enabled);
+    const configuredThinking =
+      typeof profileEntry.thinking === 'string' ? profileEntry.thinking : null;
+    const effectiveThinking = computeEffectiveThinking(configuredThinking, m.supportedLevels);
+    const roles = normalizeRoles(profileEntry.roles);
 
-      return {
-        id,
-        channel,
-        name: typeof m.name === 'string' && m.name.trim() ? m.name : id,
-        contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : null,
-        maxTokens: typeof m.maxTokens === 'number' ? m.maxTokens : null,
-        cost,
-        isFree: free,
-        supportedLevels,
-        enabled,
-        thinking: effectiveThinking,
-        effectiveThinking,
-        configuredThinking,
-        roles,
-      };
-    });
+    return {
+      ...m,
+      enabled,
+      thinking: effectiveThinking,
+      effectiveThinking,
+      configuredThinking,
+      roles,
+    };
+  });
 
   const enabledModels = models.filter((m) => m.enabled);
   const enabledById = new Map(enabledModels.map((m) => [m.id, m]));
@@ -276,15 +461,21 @@ export function getCatalogSnapshot({ force = false } = {}) {
     m.isTestModel = m.id === testModel;
   }
 
-  const binary = resolvePiBinary();
-  const version = readPiVersion(piAgentDir);
-  const etag = createHash('sha1').update(`${cacheKey}|${binary || ''}`).digest('hex').slice(0, 16);
+  const etag = createHash('sha1')
+    .update(`${cacheKey}|${binary || ''}|${ocCatalog.binary || ''}|${models.length}`)
+    .digest('hex')
+    .slice(0, 16);
 
   const snapshot = {
     pi: {
       installed: Boolean(binary),
       binary,
       version,
+    },
+    opencode: {
+      installed: Boolean(ocCatalog.installed),
+      binary: ocCatalog.binary,
+      version: ocCatalog.version,
     },
     baseUrl,
     gatewayHost,
@@ -299,6 +490,176 @@ export function getCatalogSnapshot({ force = false } = {}) {
 
   snapshotCache = { cacheKey, snapshot };
   return snapshot;
+}
+
+export function resolveModelSelection(
+  snapshot,
+  { modelId = null, harness = null, mode = 'review', piAgentDir = resolvePiAgentDir() } = {}
+) {
+  const normalizedHarness =
+    typeof harness === 'string' && harness.trim() ? harness.trim().toLowerCase() : null;
+  if (normalizedHarness && !['pi', 'opencode'].includes(normalizedHarness)) {
+    throw new Error(`Invalid harness "${harness}". Expected "pi" or "opencode".`);
+  }
+
+  const byId = new Map(snapshot.models.map((m) => [m.id, m]));
+  const requested = typeof modelId === 'string' && modelId.trim() ? modelId.trim() : null;
+
+  if (requested) {
+    // 1. Direct canonical match
+    const exact = byId.get(requested);
+    if (exact) {
+      if (normalizedHarness && exact.harness !== normalizedHarness) {
+        // Check if caller passed --harness opencode --model <provider>/<id> which also exists in pi
+        if (normalizedHarness === 'opencode' && !isOpenCodeModelId(requested)) {
+          const ocMatch = byId.get(`${OPENCODE_ID_PREFIX}${requested}`);
+          if (ocMatch) {
+            return {
+              id: ocMatch.id,
+              harness: 'opencode',
+              provider: ocMatch.provider,
+              rawModelId: ocMatch.rawModelId,
+              isLocal: Boolean(ocMatch.isLocal),
+              authType: ocMatch.authType || 'stored',
+              catalogModel: ocMatch,
+            };
+          }
+        }
+        throw new Error(
+          `Model "${requested}" belongs to harness "${exact.harness}", not "${normalizedHarness}".`
+        );
+      }
+      return {
+        id: exact.id,
+        harness: exact.harness,
+        provider: exact.provider,
+        rawModelId: exact.rawModelId,
+        isLocal: Boolean(exact.isLocal),
+        authType: exact.authType || 'api_key',
+        catalogModel: exact,
+      };
+    }
+
+    // 2. Explicit oc: prefix or --harness opencode
+    if (isOpenCodeModelId(requested) || normalizedHarness === 'opencode') {
+      const parsed = parseOpenCodeModelId(requested);
+      if (!parsed) {
+        throw new Error(
+          `Invalid OpenCode model "${requested}". Expected format "oc:<provider>/<model>" or "--harness opencode --model <provider>/<model>".`
+        );
+      }
+      const ocMatch = byId.get(parsed.canonicalId) || null;
+      return {
+        id: ocMatch ? ocMatch.id : parsed.canonicalId,
+        harness: 'opencode',
+        provider: ocMatch ? ocMatch.provider : parsed.provider,
+        rawModelId: ocMatch ? ocMatch.rawModelId : parsed.rawModelId,
+        isLocal: ocMatch ? Boolean(ocMatch.isLocal) : parsed.provider === 'magpie',
+        authType: ocMatch?.authType || (parsed.provider === 'opencode' ? 'public' : 'stored'),
+        catalogModel: ocMatch,
+      };
+    }
+
+    // 3. Unambiguous shorthand fallback to OpenCode when --harness is omitted
+    if (!normalizedHarness) {
+      const ocShorthand = byId.get(`${OPENCODE_ID_PREFIX}${requested}`);
+      if (ocShorthand) {
+        return {
+          id: ocShorthand.id,
+          harness: 'opencode',
+          provider: ocShorthand.provider,
+          rawModelId: ocShorthand.rawModelId,
+          isLocal: Boolean(ocShorthand.isLocal),
+          authType: ocShorthand.authType || 'stored',
+          catalogModel: ocShorthand,
+        };
+      }
+    }
+
+    // 4. Uncatalogued Pi model: check if prefix matches a known non-magpie Pi provider
+    const knownPiProviders = new Set(
+      snapshot.models.filter((m) => m.harness === 'pi').map((m) => m.provider)
+    );
+    const authTypes = readPiAuthTypes(piAgentDir);
+    for (const p of authTypes.keys()) knownPiProviders.add(p);
+
+    const slashIdx = requested.indexOf('/');
+    if (slashIdx > 0) {
+      const maybeProvider = requested.slice(0, slashIdx);
+      const restModel = requested.slice(slashIdx + 1);
+      if (maybeProvider !== 'magpie' && knownPiProviders.has(maybeProvider) && restModel) {
+        return {
+          id: requested,
+          harness: 'pi',
+          provider: maybeProvider,
+          rawModelId: restModel,
+          isLocal: false,
+          authType: authTypes.get(maybeProvider) || 'api_key',
+          catalogModel: null,
+        };
+      }
+    }
+
+    // Default fallback for uncatalogued Pi models: Magpie provider (100% backward compatible)
+    return {
+      id: requested,
+      harness: 'pi',
+      provider: 'magpie',
+      rawModelId: requested,
+      isLocal: isLoopbackUrl(snapshot.baseUrl || DEFAULT_BASE_URL),
+      authType: authTypes.get('magpie') || 'api_key',
+      catalogModel: null,
+    };
+  }
+
+  // No explicit --model: pick default constrained by --harness (if provided)
+  const pool = normalizedHarness
+    ? snapshot.models.filter((m) => m.harness === normalizedHarness)
+    : snapshot.models;
+  const enabledPool = pool.filter((m) => m.enabled);
+
+  const pickById = (id) => {
+    if (!id) return null;
+    const m = byId.get(id);
+    if (!m || !m.enabled) return null;
+    if (normalizedHarness && m.harness !== normalizedHarness) return null;
+    return m;
+  };
+
+  let chosen = null;
+  if (mode === 'ping') {
+    chosen =
+      pickById(snapshot.testModel) ||
+      enabledPool.find((m) => m.isFree) ||
+      pickById(snapshot.defaultReviewer) ||
+      enabledPool[0] ||
+      null;
+  } else if (mode === 'worker') {
+    chosen =
+      pickById(snapshot.defaultWorker) ||
+      pickById(snapshot.defaultReviewer) ||
+      enabledPool[0] ||
+      null;
+  } else {
+    chosen = pickById(snapshot.defaultReviewer) || enabledPool[0] || null;
+  }
+
+  if (!chosen) {
+    const scope = normalizedHarness ? ` for harness "${normalizedHarness}"` : '';
+    throw new Error(
+      `No enabled model available${scope} for mode "${mode}". Enable a model or pass --model.`
+    );
+  }
+
+  return {
+    id: chosen.id,
+    harness: chosen.harness,
+    provider: chosen.provider,
+    rawModelId: chosen.rawModelId,
+    isLocal: Boolean(chosen.isLocal),
+    authType: chosen.authType || 'api_key',
+    catalogModel: chosen,
+  };
 }
 
 export function probeGateway({
@@ -339,16 +700,23 @@ export function probeGateway({
   });
 }
 
-export async function getFullState({ force = false } = {}) {
-  const snapshot = getCatalogSnapshot({ force });
+export async function getFullState({ force = false, refreshOpenCode = false } = {}) {
+  const snapshot = getCatalogSnapshot({ force, refreshOpenCode });
   const gatewayProbe = await probeGateway({
     host: snapshot.gatewayHost,
     port: snapshot.gatewayPort,
   });
 
+  const models = snapshot.models.map((m) => {
+    const harnessInstalled = m.harness === 'opencode' ? snapshot.opencode.installed : snapshot.pi.installed;
+    const ready = harnessInstalled && (!m.isLocal || gatewayProbe.online);
+    return { ...m, ready };
+  });
+
   return {
     ready: true,
     pi: snapshot.pi,
+    opencode: snapshot.opencode,
     gateway: {
       host: snapshot.gatewayHost,
       port: snapshot.gatewayPort,
@@ -359,7 +727,7 @@ export async function getFullState({ force = false } = {}) {
     defaultReviewer: snapshot.defaultReviewer,
     defaultWorker: snapshot.defaultWorker,
     testModel: snapshot.testModel,
-    models: snapshot.models,
+    models,
     updatedAt: snapshot.updatedAt,
     etag: snapshot.etag,
   };
@@ -441,118 +809,126 @@ export function applyProfileAction(payload) {
   return withProfilesLock(profilesPath, () => {
     const snapshot = getCatalogSnapshot({ force: true });
     const modelById = new Map(snapshot.models.map((m) => [m.id, m]));
-    const catalogModel = modelById.get(modelId);
+    let resolvedId = modelId.trim();
+    let catalogModel = modelById.get(resolvedId);
+    if (!catalogModel && !isOpenCodeModelId(resolvedId)) {
+      const ocCandidate = modelById.get(`${OPENCODE_ID_PREFIX}${resolvedId}`);
+      if (ocCandidate) {
+        resolvedId = ocCandidate.id;
+        catalogModel = ocCandidate;
+      }
+    }
 
     const raw = readRawProfiles(profilesPath);
-  const next = {
-    defaultReviewer: raw.defaultReviewer,
-    ...(raw.defaultWorker ? { defaultWorker: raw.defaultWorker } : {}),
-    ...(raw.testModel ? { testModel: raw.testModel } : {}),
-    models: {},
-  };
-  for (const [id, entry] of Object.entries(raw.models)) {
-    if (entry && typeof entry === 'object') {
-      next.models[id] = { ...entry };
-    }
-  }
-
-  const ensureEntry = () => {
-    if (!next.models[modelId]) {
-      next.models[modelId] = {
-        enabled: false,
-        ...(catalogModel?.effectiveThinking ? { thinking: catalogModel.effectiveThinking } : {}),
-        roles: [],
-      };
-    }
-    return next.models[modelId];
-  };
-
-  switch (action) {
-    case 'setDefault': {
-      if (!catalogModel) {
-        throw new Error(`Unknown model: ${modelId}`);
+    const next = {
+      defaultReviewer: raw.defaultReviewer,
+      ...(raw.defaultWorker ? { defaultWorker: raw.defaultWorker } : {}),
+      ...(raw.testModel ? { testModel: raw.testModel } : {}),
+      models: {},
+    };
+    for (const [id, entry] of Object.entries(raw.models)) {
+      if (entry && typeof entry === 'object') {
+        next.models[id] = { ...entry };
       }
-      const entry = ensureEntry();
-      entry.enabled = true;
-      next.defaultReviewer = modelId;
-      break;
     }
 
-    case 'setDefaultWorker': {
-      if (!catalogModel) {
-        throw new Error(`Unknown model: ${modelId}`);
+    const ensureEntry = () => {
+      if (!next.models[resolvedId]) {
+        next.models[resolvedId] = {
+          enabled: false,
+          ...(catalogModel?.effectiveThinking ? { thinking: catalogModel.effectiveThinking } : {}),
+          roles: [],
+        };
       }
-      const entry = ensureEntry();
-      entry.enabled = true;
-      next.defaultWorker = modelId;
-      break;
+      return next.models[resolvedId];
+    };
+
+    switch (action) {
+      case 'setDefault': {
+        if (!catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        const entry = ensureEntry();
+        entry.enabled = true;
+        next.defaultReviewer = resolvedId;
+        break;
+      }
+
+      case 'setDefaultWorker': {
+        if (!catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        const entry = ensureEntry();
+        entry.enabled = true;
+        next.defaultWorker = resolvedId;
+        break;
+      }
+
+      case 'setThinking': {
+        if (!catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        const { thinking } = payload;
+        if (typeof thinking !== 'string' || !catalogModel.supportedLevels.includes(thinking)) {
+          const supported = catalogModel.supportedLevels.join(', ') || 'none';
+          throw new Error(
+            `Unsupported thinking level "${thinking}" for model "${resolvedId}". Supported: ${supported}`
+          );
+        }
+        const entry = ensureEntry();
+        entry.thinking = thinking;
+        break;
+      }
+
+      case 'setEnabled': {
+        const enabled = Boolean(payload.enabled);
+        if (enabled && !catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        if (!enabled && !catalogModel && !next.models[resolvedId]) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        const entry = ensureEntry();
+        entry.enabled = enabled;
+
+        if (!enabled && next.defaultReviewer === resolvedId) {
+          const nextEnabled = snapshot.models.find(
+            (m) => m.id !== resolvedId && Boolean(next.models[m.id]?.enabled)
+          );
+          next.defaultReviewer = nextEnabled ? nextEnabled.id : null;
+        } else if (enabled && !next.defaultReviewer) {
+          next.defaultReviewer = resolvedId;
+        }
+
+        if (!enabled && next.defaultWorker === resolvedId) {
+          const nextEnabled = snapshot.models.find(
+            (m) => m.id !== resolvedId && Boolean(next.models[m.id]?.enabled)
+          );
+          next.defaultWorker = nextEnabled ? nextEnabled.id : null;
+        } else if (enabled && !next.defaultWorker) {
+          next.defaultWorker = resolvedId;
+        }
+        break;
+      }
+
+      case 'setRoles': {
+        if (!catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        if (!Array.isArray(payload.roles)) {
+          throw new Error('roles must be an array of strings.');
+        }
+        const entry = ensureEntry();
+        entry.roles = normalizeRoles(payload.roles);
+        break;
+      }
+
+      default:
+        throw new Error(`Unknown profile action: ${action}`);
     }
 
-    case 'setThinking': {
-      if (!catalogModel) {
-        throw new Error(`Unknown model: ${modelId}`);
-      }
-      const { thinking } = payload;
-      if (typeof thinking !== 'string' || !catalogModel.supportedLevels.includes(thinking)) {
-        const supported = catalogModel.supportedLevels.join(', ') || 'none';
-        throw new Error(
-          `Unsupported thinking level "${thinking}" for model "${modelId}". Supported: ${supported}`
-        );
-      }
-      const entry = ensureEntry();
-      entry.thinking = thinking;
-      break;
-    }
-
-    case 'setEnabled': {
-      const enabled = Boolean(payload.enabled);
-      if (enabled && !catalogModel) {
-        throw new Error(`Unknown model: ${modelId}`);
-      }
-      if (!enabled && !catalogModel && !next.models[modelId]) {
-        throw new Error(`Unknown model: ${modelId}`);
-      }
-      const entry = ensureEntry();
-      entry.enabled = enabled;
-
-      if (!enabled && next.defaultReviewer === modelId) {
-        const nextEnabled = snapshot.models.find(
-          (m) => m.id !== modelId && Boolean(next.models[m.id]?.enabled)
-        );
-        next.defaultReviewer = nextEnabled ? nextEnabled.id : null;
-      } else if (enabled && !next.defaultReviewer) {
-        next.defaultReviewer = modelId;
-      }
-
-      if (!enabled && next.defaultWorker === modelId) {
-        const nextEnabled = snapshot.models.find(
-          (m) => m.id !== modelId && Boolean(next.models[m.id]?.enabled)
-        );
-        next.defaultWorker = nextEnabled ? nextEnabled.id : null;
-      } else if (enabled && !next.defaultWorker) {
-        next.defaultWorker = modelId;
-      }
-      break;
-    }
-
-    case 'setRoles': {
-      if (!catalogModel) {
-        throw new Error(`Unknown model: ${modelId}`);
-      }
-      if (!Array.isArray(payload.roles)) {
-        throw new Error('roles must be an array of strings.');
-      }
-      const entry = ensureEntry();
-      entry.roles = normalizeRoles(payload.roles);
-      break;
-    }
-
-    default:
-      throw new Error(`Unknown profile action: ${action}`);
-  }
-
-  writeProfilesAtomic(profilesPath, next);
-  snapshotCache = null;
-  return getCatalogSnapshot({ force: true });
+    writeProfilesAtomic(profilesPath, next);
+    snapshotCache = null;
+    return getCatalogSnapshot({ force: true });
   });
 }
