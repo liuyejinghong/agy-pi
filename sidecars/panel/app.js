@@ -15,8 +15,41 @@
 
   const t = (key, vars) => i18n().t(key, vars);
 
+  const TAB_STORAGE_KEY = 'agyRelay.tab';
+  const TAB_ORDER = ['models', 'workers', 'usage'];
+
+  // ---------- Inline monochrome SVG icons ----------
+  const RELAY_LOGO_SVG =
+    '<svg class="hdr-logo" width="16" height="16" viewBox="0 0 128 128" fill="none" aria-hidden="true">' +
+    '<path d="M44 64H84" stroke="currentColor" stroke-opacity="0.55" stroke-width="10" stroke-linecap="round"/>' +
+    '<path d="M58 47L75 64L58 81" stroke="currentColor" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<circle cx="30" cy="64" r="14" fill="currentColor"/>' +
+    '<circle cx="98" cy="64" r="12" stroke="currentColor" stroke-width="10"/>' +
+    '</svg>';
+
   const REFRESH_SVG =
-    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.75v2.75h-2.75"/></svg>';
+    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72"/><path d="M13.5 2.75v2.75h-2.75"/></svg>';
+
+  const MORE_SVG =
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
+    '<circle cx="3.2" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.8" cy="8" r="1.3"/></svg>';
+
+  const CHEVRON_SVG =
+    '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M2.5 4.25L6 7.75L9.5 4.25"/></svg>';
+
+  const CARET_RIGHT_SVG =
+    '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M4.25 2.5L7.75 6L4.25 9.5"/></svg>';
+
+  const BOLT_SVG =
+    '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M9 1.75L3.5 9h4.25L7 14.25 12.5 7H8.25L9 1.75z"/></svg>';
+
+  const SPINNER_SVG =
+    '<svg class="spin-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">' +
+    '<path d="M13.5 8a5.5 5.5 0 1 1-2.2-4.4"/></svg>';
 
   // ---------- Theme sync (matches host Antigravity light/dark theme) ----------
   function syncScheme() {
@@ -41,11 +74,81 @@
     attributeFilter: ['style'],
   });
 
-  // ---------- Helpers ----------
+  // ---------- Channel & Naming Helpers (public vendor names only) ----------
+  const HARNESS_LABEL = {
+    pi: 'Pi',
+    opencode: 'OpenCode',
+    zcode: 'ZCode',
+  };
+
+  const VENDOR_LABEL = {
+    bigmodel: 'BigModel',
+    zai: 'Z.ai',
+    openrouter: 'OpenRouter',
+    anthropic: 'Anthropic',
+    openai: 'OpenAI',
+    google: 'Google',
+    deepseek: 'DeepSeek',
+    magpie: 'Magpie',
+    moonshot: 'Moonshot',
+    qwen: 'Qwen',
+  };
+
+  function humanizeChannel(raw) {
+    let s = String(raw || '').replace(/^account:/, '');
+    const plan = /-(individual|team|enterprise)?-?coding-plan$/i.test(s);
+    s = s.replace(/-(individual|team|enterprise)?-?coding-plan$/i, '');
+    const vendor =
+      VENDOR_LABEL[s.toLowerCase()] ||
+      s
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+        .replace(/\b(ai|api|gpt|glm|llm|mcp|ui|cli)\b/gi, (w) => w.toUpperCase());
+    return plan ? `${vendor} ${t('codingPlan')}` : vendor;
+  }
+
+  function providerLabel(m) {
+    const h = HARNESS_LABEL[m?.harness] || 'Pi';
+    const ch = m?.channelLabel || humanizeChannel(m?.channel || m?.provider || 'magpie');
+    return ch && ch.toLowerCase() !== h.toLowerCase() ? `${h} · ${ch}` : h;
+  }
+
+  function providerKeyLabel(providerKey) {
+    const idx = String(providerKey || '').indexOf('::');
+    if (idx <= 0) return humanizeChannel(providerKey);
+    const h = providerKey.slice(0, idx);
+    const p = providerKey.slice(idx + 2);
+    return providerLabel({ harness: h, provider: p });
+  }
+
+  function shortId(id) {
+    const raw = String(id || '');
+    const stripped = raw.replace(/^(zc|oc):/, '');
+    return stripped.split('/').pop() || raw;
+  }
+
+  function displayName(m) {
+    if (!m) return '';
+    if (typeof m === 'string') return shortId(m);
+    return m.name || shortId(m.id);
+  }
+
+  // ---------- Formatting Helpers ----------
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => (
       { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
     ));
+
+  function safeDomId(raw) {
+    return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
+  function formatInlineCode(text) {
+    return esc(text).replace(
+      /agy-relay worker run/g,
+      '<code class="inline-code">agy-relay worker run</code>'
+    );
+  }
 
   function formatContextK(tokens) {
     if (!tokens || !Number.isFinite(Number(tokens))) return '—';
@@ -97,9 +200,31 @@
     return `${min}m${rem}s`;
   }
 
+  function readSavedTab() {
+    try {
+      const saved = localStorage.getItem(TAB_STORAGE_KEY);
+      if (saved === 'models' || saved === 'workers' || saved === 'usage') return saved;
+    } catch {
+      // Ignore storage restrictions
+    }
+    return null;
+  }
+
+  function saveTab(tabId) {
+    try {
+      localStorage.setItem(TAB_STORAGE_KEY, tabId);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+
+  const initialSavedTab = readSavedTab();
+
   // ---------- UI State ----------
   const ui = {
-    activeTab: 'workers', // 'workers' | 'models' | 'usage'
+    activeTab: initialSavedTab || 'models', // 'models' | 'workers' | 'usage'
+    hasSavedTab: Boolean(initialSavedTab),
+    initialWorkersChecked: false,
     data: null,
     workers: [],
     workerSummary: { total: 0, running: 0, idle: 0, failed: 0, closed: 0 },
@@ -115,23 +240,29 @@
     refreshing: false,
     mutating: false,
     testing: false,
+    testAllDone: 0,
+    testAllTotal: 0,
     pingResults: Object.create(null),
     lastFetchAt: 0,
-    lastSyncLabel: '',
-    statusTone: 'neutral',
-    statusText: '',
-    otherModelsOpen: false,
+    toast: null, // { text, tone: 'ok'|'err'|'neutral', undo?: { modelId, name }, at }
+    toastTimer: null,
+    menuOpen: false,
+    addModelsOpen: false,
+    presetsOpen: false,
     modelFilter: 'all', // 'all' | 'pi' | 'opencode' | 'zcode' | 'free'
     modelSearch: '',
     showAllMirrors: false,
     openProviderGroups: new Set(),
-    editingRolesModelId: null,
+    expandedModelId: null,
+    confirmKey: null,
+    confirmTimer: null,
     pollTimer: null,
     workersInFlight: false,
     workersReqSeq: 0,
     detailReqSeq: 0,
     usageReqSeq: 0,
     workersPollErrors: 0,
+    deferredRender: false,
   };
 
   function getModels() {
@@ -139,13 +270,208 @@
   }
 
   function findModel(id) {
+    if (!id) return null;
     return getModels().find((m) => m.id === id) || null;
   }
 
-  function setStatus(text, tone = 'neutral') {
-    ui.statusText = text;
-    ui.statusTone = tone;
-    ui.lastSyncLabel = formatClock();
+  function displayModelById(id) {
+    const m = findModel(id);
+    return m ? displayName(m) : shortId(id);
+  }
+
+  function isModelReady(model) {
+    if (typeof model?.ready === 'boolean') return model.ready;
+    const online = Boolean(ui.data?.gateway?.online);
+    const harnessInstalled =
+      model?.harness === 'opencode'
+        ? Boolean(ui.data?.opencode?.installed)
+        : model?.harness === 'zcode'
+          ? Boolean(ui.data?.zcode?.installed)
+          : Boolean(ui.data?.pi?.installed);
+    const authReady = model?.authReady !== false;
+    return harnessInstalled && authReady && (!model?.isLocal || online);
+  }
+
+  function isModelFoldedByDefault(m) {
+    return Boolean(m.isMirror || m.providerHidden || m.ready === false);
+  }
+
+  // ---------- Toast (renders into sibling #toast ONLY — never re-renders #app) ----------
+  function clearToastTimer() {
+    if (ui.toastTimer) {
+      clearTimeout(ui.toastTimer);
+      ui.toastTimer = null;
+    }
+  }
+
+  function renderToast() {
+    const host = document.getElementById('toast');
+    if (!host) return;
+    if (!ui.toast || !ui.toast.text) {
+      host.innerHTML = '';
+      return;
+    }
+    const tone = ui.toast.tone || 'neutral';
+    const toneClass = tone === 'ok' ? 'is-ok' : tone === 'err' ? 'is-err' : '';
+    const role = tone === 'err' ? 'alert' : 'status';
+    const icon = tone === 'ok' ? '✓' : tone === 'err' ? '✗' : '•';
+
+    host.innerHTML = `
+      <div class="toast ${toneClass}" role="${role}">
+        <span class="toast-icon" aria-hidden="true">${icon}</span>
+        <span class="toast-text" title="${esc(ui.toast.text)}">${esc(ui.toast.text)}</span>
+        ${
+          ui.toast.undo
+            ? `<button type="button" class="toast-undo" data-action="toast-undo">${esc(t('undo'))}</button>`
+            : ''
+        }
+        <button type="button" class="toast-close" data-action="toast-dismiss" aria-label="${esc(t('dismissAria'))}">×</button>
+      </div>
+    `;
+  }
+
+  function showToast(text, tone = 'neutral', opts = {}) {
+    clearToastTimer();
+    ui.toast = {
+      text: String(text || ''),
+      tone,
+      undo: opts.undo || null,
+      at: Date.now(),
+    };
+    renderToast();
+    if (tone !== 'err') {
+      ui.toastTimer = setTimeout(() => {
+        ui.toastTimer = null;
+        ui.toast = null;
+        renderToast();
+      }, 4000);
+    }
+  }
+
+  function clearToast() {
+    clearToastTimer();
+    ui.toast = null;
+    renderToast();
+  }
+
+  // ---------- 2-step inline confirm helper ----------
+  function clearConfirm() {
+    if (ui.confirmTimer) {
+      clearTimeout(ui.confirmTimer);
+      ui.confirmTimer = null;
+    }
+    ui.confirmKey = null;
+  }
+
+  function armConfirm(key) {
+    clearConfirm();
+    ui.confirmKey = key;
+    ui.confirmTimer = setTimeout(() => {
+      ui.confirmTimer = null;
+      if (ui.confirmKey === key) {
+        ui.confirmKey = null;
+        renderPreservingFocus();
+      }
+    }, 3000);
+    renderPreservingFocus();
+  }
+
+  // ---------- Focus-preserving & Select-safe Rendering (§7.3) ----------
+  function isSelectFocused() {
+    const ae = document.activeElement;
+    const root = document.getElementById('app');
+    return Boolean(ae && ae.tagName === 'SELECT' && root && root.contains(ae));
+  }
+
+  function requestRender({ fromPoll = false } = {}) {
+    if (fromPoll && isSelectFocused()) {
+      ui.deferredRender = true;
+      return;
+    }
+    ui.deferredRender = false;
+    renderPreservingFocus();
+  }
+
+  function flushDeferredRenderIfSafe() {
+    if (!ui.deferredRender) return;
+    queueMicrotask(() => {
+      if (ui.deferredRender && !isSelectFocused()) {
+        ui.deferredRender = false;
+        renderPreservingFocus();
+      }
+    });
+  }
+
+  function computeHealthInfo(models) {
+    const pi = ui.data?.pi || {};
+    const oc = ui.data?.opencode || {};
+    const zc = ui.data?.zcode || {};
+    const gw = ui.data?.gateway || {};
+    const online = Boolean(gw.online);
+    const anyHarness = Boolean(pi.installed || oc.installed || zc.installed);
+    const enabledModels = models.filter((m) => m.enabled);
+    const readyCount = enabledModels.filter((m) => isModelReady(m)).length;
+    const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
+
+    let dotClass = 'dot-muted';
+    if (ui.data) {
+      if (!anyHarness) {
+        dotClass = 'dot-err';
+      } else if (enabledModels.length > 0) {
+        if (readyCount === 0) dotClass = 'dot-err';
+        else if (readyCount < enabledModels.length) dotClass = 'dot-warn';
+        else if (!online && enabledModels.some((m) => m.isLocal)) dotClass = 'dot-warn';
+        else dotClass = 'dot-ok';
+      } else {
+        dotClass = online ? 'dot-ok' : 'dot-warn';
+      }
+    }
+
+    const piText = pi.installed ? `pi${pi.version ? ` ${pi.version}` : ''}` : t('piMissing');
+    const ocText = oc.installed ? `oc${oc.version ? ` ${oc.version}` : ''}` : '';
+    const zcText = zc.installed ? `zc${zc.version ? ` ${zc.version}` : ''}` : '';
+    const gwText = online
+      ? `Magpie ${hostPort}${gw.latencyMs != null ? ` (${gw.latencyMs}ms)` : ''}`
+      : `Magpie ${t('offline')}`;
+    const readyText =
+      enabledModels.length > 0 ? `${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}` : '';
+
+    const tip = ui.data
+      ? [piText, ocText, zcText, gwText, readyText].filter(Boolean).join(' · ')
+      : t('healthTitle');
+
+    return { dotClass, tip, anyHarness, online, pi, oc, zc, gw, enabledModels, readyCount };
+  }
+
+  function updateWorkerChrome() {
+    const root = document.getElementById('app');
+    if (!root) return;
+
+    const workersTabBtn = root.querySelector('.tab[data-tab="workers"]');
+    if (workersTabBtn) {
+      const runCount = ui.workerSummary?.running || 0;
+      let badge = workersTabBtn.querySelector('.tab-badge');
+      if (runCount > 0) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'tab-badge tabular-nums';
+          workersTabBtn.appendChild(badge);
+        }
+        badge.textContent = String(runCount);
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+
+    const healthBtn = root.querySelector('.hdr-health');
+    if (healthBtn && ui.data) {
+      const info = computeHealthInfo(getModels());
+      healthBtn.title = info.tip;
+      const dot = healthBtn.querySelector('.dot');
+      if (dot) {
+        dot.className = `dot ${info.dotClass}`;
+      }
+    }
   }
 
   // ---------- Two-Speed Visibility-Gated Polling (0 polling when hidden) ----------
@@ -184,7 +510,9 @@
       return;
     }
     ui.refreshing = true;
-    if (!silent) render();
+    if (!silent) {
+      requestRender({ fromPoll: false });
+    }
 
     try {
       const url = force ? '/api/state?force=1' : '/api/state';
@@ -195,17 +523,13 @@
       }
       ui.data = payload;
       ui.lastFetchAt = Date.now();
-      ui.lastSyncLabel = formatClock(payload.updatedAt);
-      if (force) {
-        setStatus(t('statusRefreshed'), 'neutral');
-      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setStatus(t('statusError', { error: msg }), 'err');
+      showToast(t('statusError', { error: msg }), 'err');
     } finally {
       ui.loading = false;
       ui.refreshing = false;
-      render();
+      requestRender({ fromPoll: silent });
     }
   }
 
@@ -236,25 +560,40 @@
         if (payload.etag) ui.workersEtag = payload.etag;
         return;
       }
+
       const changed = !checkEtag || payload.etag !== ui.workersEtag;
       ui.workers = Array.isArray(payload.jobs) ? payload.jobs : [];
       ui.workerSummary = payload.summary || ui.workerSummary;
       ui.workersEtag = payload.etag || null;
       ui.workersStatTag = payload.statTag || null;
 
-      if (ui.selectedJobId && changed) {
+      // Smart first-load default: open Workers if no saved tab and any worker is running
+      let autoSwitchedToWorkers = false;
+      if (!ui.initialWorkersChecked) {
+        ui.initialWorkersChecked = true;
+        if (!ui.hasSavedTab && ui.workers.some((w) => w.effectiveStatus === 'running')) {
+          ui.activeTab = 'workers';
+          autoSwitchedToWorkers = true;
+        }
+      }
+
+      if (ui.activeTab === 'workers' && ui.selectedJobId && changed) {
         await loadWorkerDetail(ui.selectedJobId, { silent: true });
       }
-      if (changed || !silent) {
-        render();
+
+      if (autoSwitchedToWorkers) {
+        requestRender({ fromPoll: false });
+      } else if (ui.activeTab !== 'workers') {
+        updateWorkerChrome();
+      } else if (changed || !silent) {
+        requestRender({ fromPoll: silent });
       }
     } catch (err) {
       if (reqSeq !== ui.workersReqSeq) return;
       ui.workersPollErrors += 1;
       if (!silent) {
         const msg = err instanceof Error ? err.message : String(err);
-        setStatus(t('statusError', { error: msg }), 'err');
-        render();
+        showToast(t('statusError', { error: msg }), 'err');
       }
     } finally {
       if (reqSeq === ui.workersReqSeq) {
@@ -276,13 +615,14 @@
       }
       if (reqSeq !== ui.detailReqSeq || ui.selectedJobId !== jobId) return;
       ui.selectedJobDetail = payload;
-      if (!silent) render();
+      if (!silent && ui.activeTab === 'workers') {
+        requestRender({ fromPoll: false });
+      }
     } catch (err) {
       if (reqSeq !== ui.detailReqSeq) return;
       if (!silent) {
         const msg = err instanceof Error ? err.message : String(err);
-        setStatus(t('statusError', { error: msg }), 'err');
-        render();
+        showToast(t('statusError', { error: msg }), 'err');
       }
     }
   }
@@ -298,21 +638,22 @@
       }
       if (reqSeq !== ui.usageReqSeq || ui.usageDays !== requestedDays) return;
       ui.usage = payload;
-      render();
+      if (ui.activeTab === 'usage') {
+        requestRender({ fromPoll: false });
+      }
     } catch (err) {
       if (reqSeq !== ui.usageReqSeq) return;
       if (!silent) {
         const msg = err instanceof Error ? err.message : String(err);
-        setStatus(t('statusError', { error: msg }), 'err');
-        render();
+        showToast(t('statusError', { error: msg }), 'err');
       }
     }
   }
 
-  async function mutateProfile(payload, onSuccessMessage) {
+  async function mutateProfile(payload, onSuccessMessage, toastOpts = {}) {
     if (ui.mutating) return;
     ui.mutating = true;
-    render();
+    requestRender({ fromPoll: false });
     try {
       const resp = await apiFetch('/api/profile', {
         method: 'POST',
@@ -325,20 +666,23 @@
       }
       ui.data = next;
       ui.lastFetchAt = Date.now();
-      setStatus(onSuccessMessage, 'neutral');
+      if (onSuccessMessage) {
+        showToast(onSuccessMessage, toastOpts.tone || 'neutral', toastOpts);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setStatus(t('statusError', { error: msg }), 'err');
+      showToast(t('statusError', { error: msg }), 'err');
     } finally {
       ui.mutating = false;
-      render();
+      requestRender({ fromPoll: false });
     }
   }
 
   async function runWorkerAction(endpoint, jobId, onSuccess) {
     if (ui.mutating) return;
+    clearConfirm();
     ui.mutating = true;
-    render();
+    requestRender({ fromPoll: false });
     try {
       const resp = await apiFetch(endpoint, {
         method: 'POST',
@@ -349,25 +693,23 @@
       if (!resp.ok || res?.ok === false) {
         throw new Error(res?.error || `HTTP ${resp.status}`);
       }
-      setStatus(onSuccess(res), 'ok');
+      showToast(onSuccess(res), 'ok');
       await loadWorkers({ silent: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setStatus(t('statusError', { error: msg }), 'err');
+      showToast(t('statusError', { error: msg }), 'err');
     } finally {
       ui.mutating = false;
-      render();
+      requestRender({ fromPoll: false });
     }
   }
 
-  async function pingSingleModel(modelId, { quietBanner = false } = {}) {
+  async function pingSingleModel(modelId, { quietToast = false } = {}) {
     if (!modelId) return false;
     if (ui.pingResults[modelId]?.status === 'testing') return false;
+    const modelName = displayModelById(modelId);
     ui.pingResults[modelId] = { status: 'testing', at: Date.now() };
-    if (!quietBanner) {
-      setStatus(t('statusTestingModel', { model: modelId }), 'neutral');
-    }
-    render();
+    requestRender({ fromPoll: false });
 
     try {
       const resp = await apiFetch('/api/test-connection', {
@@ -393,10 +735,10 @@
         costUsd: res.costUsd ?? 0,
         at: Date.now(),
       };
-      if (!quietBanner) {
-        setStatus(
+      if (!quietToast) {
+        showToast(
           t('statusTestOk', {
-            model: res.model || modelId,
+            name: modelName,
             thinking: res.thinking || 'min',
             sec,
             tokens: totalTokens,
@@ -405,7 +747,7 @@
           'ok'
         );
       }
-      render();
+      requestRender({ fromPoll: false });
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -414,10 +756,10 @@
         error: msg,
         at: Date.now(),
       };
-      if (!quietBanner) {
-        setStatus(t('statusTestFail', { model: modelId, error: msg }), 'err');
+      if (!quietToast) {
+        showToast(t('statusTestFail', { name: modelName, error: msg }), 'err');
       }
-      render();
+      requestRender({ fromPoll: false });
       return false;
     }
   }
@@ -428,8 +770,9 @@
     if (enabled.length === 0) return;
 
     ui.testing = true;
-    setStatus(t('statusTestingAll', { count: enabled.length }), 'neutral');
-    render();
+    ui.testAllDone = 0;
+    ui.testAllTotal = enabled.length;
+    requestRender({ fromPoll: false });
 
     let passed = 0;
     const queue = enabled.map((m) => m.id);
@@ -438,134 +781,57 @@
       while (queue.length > 0) {
         const nextId = queue.shift();
         if (!nextId) break;
-        const ok = await pingSingleModel(nextId, { quietBanner: true });
+        const ok = await pingSingleModel(nextId, { quietToast: true });
         if (ok) passed += 1;
+        ui.testAllDone += 1;
+        requestRender({ fromPoll: false });
       }
     });
 
     try {
       await Promise.all(workers);
-      setStatus(
+      showToast(
         t('statusTestAllDone', { ok: passed, total: enabled.length }),
         passed === enabled.length ? 'ok' : 'err'
       );
       await loadState({ force: false, silent: true });
     } finally {
       ui.testing = false;
-      render();
+      ui.testAllDone = 0;
+      ui.testAllTotal = 0;
+      requestRender({ fromPoll: false });
     }
   }
 
-  function renderPingBadge(modelId) {
-    const info = ui.pingResults[modelId];
-    if (!info) return '';
-    if (info.status === 'testing') {
-      return `<span class="pill pill-badge ping-badge is-testing">${esc(t('testing'))}</span>`;
-    }
-    if (info.status === 'ok') {
-      const sec = info.durationMs != null ? (Number(info.durationMs) / 1000).toFixed(1) : '—';
-      const tokShort = info.totalTokens > 0 ? ` · ${formatContextK(info.totalTokens)}t` : '';
-      const tip = t('pingDetailOk', {
-        thinking: info.thinking || 'min',
-        inTok: info.inputTokens ?? 0,
-        outTok: info.outputTokens ?? 0,
-        sec,
-        cost: formatUsd(info.costUsd),
-      });
-      return `<span class="pill pill-badge ping-badge is-ok tabular-nums" title="${esc(tip)}">✓ ${esc(sec)}s${esc(tokShort)}</span>`;
-    }
-    const tip = t('pingDetailFail', { error: info.error || 'unknown error' });
-    return `<span class="pill pill-badge ping-badge is-err" title="${esc(tip)}">✗ ${esc(t('pingFailShort'))}</span>`;
-  }
-
-  // ---------- Renderers ----------
-  function isModelReady(model) {
-    if (typeof model?.ready === 'boolean') return model.ready;
-    const online = Boolean(ui.data?.gateway?.online);
-    const harnessInstalled =
-      model?.harness === 'opencode'
-        ? Boolean(ui.data?.opencode?.installed)
-        : model?.harness === 'zcode'
-          ? Boolean(ui.data?.zcode?.installed)
-          : Boolean(ui.data?.pi?.installed);
-    const authReady = model?.authReady !== false;
-    return harnessInstalled && authReady && (!model?.isLocal || online);
-  }
-
-  function formatHarnessShort(harness) {
-    if (harness === 'opencode') return 'oc';
-    if (harness === 'zcode') return 'zc';
-    return 'pi';
-  }
-
-  function formatHarnessTag(model) {
-    const h = formatHarnessShort(model?.harness);
-    const prov = model?.channel || model?.provider || 'magpie';
-    return `${h} · ${prov}`;
-  }
-
+  // ---------- Header & Tabs Renderers ----------
   function renderHeader(models) {
     const appEl = document.getElementById('app');
     const version = appEl?.dataset?.version || '';
-    const pi = ui.data?.pi || {};
-    const oc = ui.data?.opencode || {};
-    const zc = ui.data?.zcode || {};
-    const gw = ui.data?.gateway || {};
-    const online = Boolean(gw.online);
-    const anyHarness = Boolean(pi.installed || oc.installed || zc.installed);
-    const enabledModels = models.filter((m) => m.enabled);
-    const readyCount = enabledModels.filter((m) => isModelReady(m)).length;
-    const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
-    const piText = pi.installed
-      ? `pi${pi.version ? ` ${pi.version}` : ''}`
-      : t('piMissing');
-    const ocText = oc.installed ? `oc${oc.version ? ` ${oc.version}` : ''}` : '';
-    const zcText = zc.installed ? `zc${zc.version ? ` ${zc.version}` : ''}` : '';
-    const latency = online && gw.latencyMs != null ? ` ${gw.latencyMs}ms` : '';
-    const gwTip = [
-      piText,
-      ocText,
-      zcText,
-      `${t('gatewayLabel')} (${hostPort})`,
-      `${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}`,
-    ]
-      .filter(Boolean)
-      .join(' · ');
+    const lang = i18n().getLang();
+    const health = computeHealthInfo(models);
+    const { pi, oc, zc, gw, online } = health;
 
-    const headerOk = readyCount > 0 || online || oc.installed || zc.installed;
+    const piVal = pi.installed ? pi.version || t('online') : t('piMissing');
+    const ocVal = oc.installed ? oc.version || t('online') : t('ocMissing');
+    const zcVal = zc.installed ? zc.version || t('online') : t('zcMissing');
+    const gwVal = online
+      ? `${t('online')}${gw.latencyMs != null ? ` · ${gw.latencyMs}ms` : ''}`
+      : t('offline');
 
     return `
-      <header class="panel-header">
-        <div class="header-left">
-          <h1 class="panel-title truncate">${esc(t('title'))}</h1>
-          ${version ? `<span class="version-tag tabular-nums">${esc(version)}</span>` : ''}
-          ${
-            ui.data
-              ? `<span class="gw-pill tabular-nums" title="${esc(gwTip)}">
-                  <span class="dot ${!anyHarness ? 'dot-warn' : headerOk ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
-                  <span class="mono">${esc(piText)}</span>
-                  ${ocText ? `<span class="gw-sep">·</span><span class="mono">${esc(ocText)}</span>` : ''}
-                  ${zcText ? `<span class="gw-sep">·</span><span class="mono">${esc(zcText)}</span>` : ''}
-                  <span class="gw-sep">·</span>
-                  <span>${esc(online ? `Magpie${latency}` : t('offline'))}</span>
-                </span>`
-              : ''
-          }
-        </div>
-        <div class="header-actions">
+      <header class="hdr">
+        <div class="hdr-brand">
+          ${RELAY_LOGO_SVG}
+          <h1 class="hdr-title">${esc(t('title'))}</h1>
           <button
             type="button"
-            class="btn btn-compact ${headerOk ? 'tone-ok' : 'tone-err'}"
-            data-action="test-conn"
-            title="${esc(t('testAllEnabledTitle'))}"
-            ${ui.testing || !anyHarness || enabledModels.length === 0 ? 'disabled' : ''}
-          >${esc(
-            ui.testing
-              ? t('testing')
-              : enabledModels.length > 0
-                ? t('testAllEnabled', { count: enabledModels.length })
-                : t('testConn')
-          )}</button>
+            class="hdr-health"
+            data-action="open-health-menu"
+            title="${esc(health.tip)}"
+            aria-label="${esc(t('healthTitle'))}"
+          ><span class="dot ${health.dotClass}" aria-hidden="true"></span></button>
+        </div>
+        <div class="hdr-actions">
           <button
             type="button"
             class="icon-btn ${ui.refreshing ? 'is-spinning' : ''}"
@@ -574,12 +840,58 @@
             aria-label="${esc(t('refresh'))}"
             ${ui.refreshing ? 'disabled' : ''}
           >${REFRESH_SVG}</button>
-          <button
-            type="button"
-            class="btn btn-lang"
-            data-action="toggle-lang"
-            title="${esc(t('langTitle'))}"
-          >${esc(t('langBtn'))}</button>
+          <details id="hdr-menu" class="hdr-menu" ${ui.menuOpen ? 'open' : ''}>
+            <summary class="icon-btn" title="${esc(t('menuTitle'))}" aria-label="${esc(t('menuTitle'))}">${MORE_SVG}</summary>
+            <div class="hdr-menu-panel">
+              <div class="menu-sec">
+                <div class="menu-sec-title">${esc(t('environment'))}</div>
+                <div class="menu-row">
+                  <span class="dot ${pi.installed ? 'dot-ok' : 'dot-warn'}" aria-hidden="true"></span>
+                  <span class="menu-env-name">Pi</span>
+                  <span class="menu-env-val tabular-nums">${esc(piVal)}</span>
+                </div>
+                <div class="menu-row">
+                  <span class="dot ${oc.installed ? 'dot-ok' : 'dot-muted'}" aria-hidden="true"></span>
+                  <span class="menu-env-name">OpenCode</span>
+                  <span class="menu-env-val tabular-nums">${esc(ocVal)}</span>
+                </div>
+                <div class="menu-row">
+                  <span class="dot ${zc.installed ? 'dot-ok' : 'dot-muted'}" aria-hidden="true"></span>
+                  <span class="menu-env-name">ZCode</span>
+                  <span class="menu-env-val tabular-nums">${esc(zcVal)}</span>
+                </div>
+                <div class="menu-row">
+                  <span class="dot ${online ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
+                  <span class="menu-env-name">Magpie</span>
+                  <span class="menu-env-val tabular-nums">${esc(gwVal)}</span>
+                </div>
+              </div>
+              <div class="menu-div"></div>
+              <div class="menu-sec">
+                <div class="menu-lang">
+                  <span class="menu-sec-title">${esc(t('language'))}</span>
+                  <div class="hdr-actions" role="group" aria-label="${esc(t('language'))}">
+                    <button
+                      type="button"
+                      class="menu-lang-btn ${lang === 'zh' ? 'is-active' : ''}"
+                      aria-pressed="${lang === 'zh' ? 'true' : 'false'}"
+                      data-action="menu-lang"
+                      data-lang="zh"
+                    >中文</button>
+                    <button
+                      type="button"
+                      class="menu-lang-btn ${lang === 'en' ? 'is-active' : ''}"
+                      aria-pressed="${lang === 'en' ? 'true' : 'false'}"
+                      data-action="menu-lang"
+                      data-lang="en"
+                    >English</button>
+                  </div>
+                </div>
+              </div>
+              <div class="menu-div"></div>
+              <div class="menu-ver tabular-nums">${esc(version ? `${t('title')} ${version}` : t('title'))}</div>
+            </div>
+          </details>
         </div>
       </header>
     `;
@@ -588,309 +900,246 @@
   function renderTabs() {
     const runCount = ui.workerSummary?.running || 0;
     const tabs = [
-      { id: 'workers', label: t('tabWorkers'), badge: runCount > 0 ? String(runCount) : '' },
       { id: 'models', label: t('tabModels'), badge: '' },
+      { id: 'workers', label: t('tabWorkers'), badge: runCount > 0 ? String(runCount) : '' },
       { id: 'usage', label: t('tabUsage'), badge: '' },
     ];
     return `
-      <nav class="tab-bar" role="tablist">
+      <nav class="tabs" role="tablist">
         ${tabs
-          .map(
-            (tab) => `
-          <button
-            type="button"
-            role="tab"
-            aria-selected="${ui.activeTab === tab.id ? 'true' : 'false'}"
-            class="tab-btn ${ui.activeTab === tab.id ? 'is-active' : ''}"
-            data-action="switch-tab"
-            data-tab="${esc(tab.id)}"
-          >
-            <span>${esc(tab.label)}</span>
-            ${tab.badge ? `<span class="tab-badge tabular-nums">${esc(tab.badge)}</span>` : ''}
-          </button>
-        `
-          )
+          .map((tab) => {
+            const active = ui.activeTab === tab.id;
+            return `
+              <button
+                type="button"
+                role="tab"
+                id="tab-${tab.id}"
+                aria-selected="${active ? 'true' : 'false'}"
+                aria-controls="panel-${tab.id}"
+                tabindex="${active ? '0' : '-1'}"
+                class="tab ${active ? 'is-active' : ''}"
+                data-action="switch-tab"
+                data-tab="${tab.id}"
+                data-focus-key="tab:${tab.id}"
+              >
+                <span>${esc(tab.label)}</span>
+                ${tab.badge ? `<span class="tab-badge tabular-nums">${esc(tab.badge)}</span>` : ''}
+              </button>
+            `;
+          })
           .join('')}
       </nav>
     `;
   }
 
-  function renderStatusBanner() {
-    if (!ui.statusText) return '';
-    const toneClass = ui.statusTone === 'ok' ? 'is-ok' : ui.statusTone === 'err' ? 'is-err' : '';
-    return `
-      <div class="status-banner ${toneClass}" role="status">
-        <span class="status-text" title="${esc(ui.statusText)}">${esc(ui.statusText)}</span>
-        <div class="status-right">
-          ${ui.lastSyncLabel ? `<span class="status-time tabular-nums">${esc(ui.lastSyncLabel)}</span>` : ''}
-          <button type="button" class="status-dismiss" data-action="dismiss-status" aria-label="Dismiss">×</button>
-        </div>
-      </div>
-    `;
-  }
+  // ---------- Tab 1: Models ----------
+  function renderAssignmentsBar(enabledModels) {
+    if (!ui.data) return '';
+    const defaultId = ui.data?.defaultReviewer || '';
+    const workerId = ui.data?.defaultWorker || '';
 
-  // ---------- Tab 1: Workers ----------
-  function statusDotClass(status) {
-    if (status === 'running') return 'dot-pulse';
-    if (status === 'idle' || status === 'completed') return 'dot-ok';
-    if (status === 'failed' || status === 'orphaned') return 'dot-err';
-    return 'dot-warn';
-  }
-
-  function renderWorkerDetailDrawer(job) {
-    if (ui.selectedJobId !== job.jobId) return '';
-    const detail = ui.selectedJobDetail;
-    if (!detail || detail.jobId !== job.jobId) {
-      return `<div class="worker-drawer"><div class="drawer-empty">${esc(t('loading'))}</div></div>`;
+    const nameCounts = new Map();
+    for (const m of enabledModels) {
+      const n = displayName(m);
+      nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
     }
 
-    let bodyHtml = '';
-    if (ui.detailTab === 'events') {
-      const events = Array.isArray(detail.recentEvents) ? detail.recentEvents : [];
-      if (events.length === 0) {
-        bodyHtml = `<div class="drawer-empty">${esc(t('noEvents'))}</div>`;
-      } else {
-        bodyHtml = `<ul class="event-list">
-          ${events
-            .slice(-20)
-            .reverse()
-            .map((ev) => {
-              const label = ev.tool
-                ? `${ev.type}: ${ev.tool}${ev.isError ? ' (err)' : ''}`
-                : ev.type;
-              const summary = ev.summary || ev.promptPreview || ev.error || '';
-              return `<li class="event-row">
-                <span class="event-time mono tabular-nums">${esc(formatClock(ev.ts))}</span>
-                <span class="event-type mono">${esc(label)}</span>
-                ${summary ? `<span class="event-summary truncate" title="${esc(summary)}">${esc(summary)}</span>` : ''}
-              </li>`;
-            })
-            .join('')}
-        </ul>`;
+    const optionLabel = (m) => {
+      const n = displayName(m);
+      if ((nameCounts.get(n) || 0) > 1) {
+        return `${n} — ${HARNESS_LABEL[m.harness] || 'Pi'}`;
       }
-    } else if (ui.detailTab === 'diff') {
-      const files = Array.isArray(detail.diff?.files) ? detail.diff.files : [];
-      if (files.length === 0) {
-        bodyHtml = `<div class="drawer-empty">${esc(t('noDiff'))}</div>`;
-      } else {
-        bodyHtml = `
-          <ul class="diff-file-list">
-            ${files
-              .map(
-                (f) => `<li class="diff-file-row mono">
-                <span class="diff-status">${esc(f.status || 'M')}</span>
-                <span class="diff-path truncate" title="${esc(f.path)}">${esc(f.path)}</span>
-                <span class="diff-stat tabular-nums">+${esc(f.added || 0)} -${esc(f.deleted || 0)}</span>
-              </li>`
-              )
-              .join('')}
-          </ul>
-          ${
-            detail.diff?.patch
-              ? `<pre class="diff-patch mono">${esc(detail.diff.patch.slice(0, 6000))}</pre>`
-              : ''
-          }
-        `;
+      return n;
+    };
+
+    const buildOptions = (selectedId) => {
+      const opts = enabledModels.map(
+        (m) => `<option value="${esc(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${esc(optionLabel(m))}</option>`
+      );
+      if (selectedId && !enabledModels.some((m) => m.id === selectedId)) {
+        const label = `${displayModelById(selectedId)}${t('notEnabledSuffix')}`;
+        opts.push(`<option value="${esc(selectedId)}" selected>${esc(label)}</option>`);
       }
-    } else {
-      const meta = detail.meta || {};
-      const st = detail.state || {};
-      const h = st.harness || meta.harness || 'pi';
-      const prov = st.provider || meta.provider || 'magpie';
-      bodyHtml = `
-        <dl class="info-grid mono">
-          <dt>jobId</dt><dd>${esc(detail.jobId)}</dd>
-          <dt>harness</dt><dd>${esc(h)} · ${esc(prov)}</dd>
-          <dt>cwd</dt><dd class="truncate" title="${esc(meta.cwd || st.cwd || '')}">${esc(meta.cwd || st.cwd || '—')}</dd>
-          <dt>preset</dt><dd>${esc(meta.preset || st.preset || 'worker')}</dd>
-          <dt>session</dt><dd>${detail.sessionExists ? `${Math.round(detail.sessionBytes / 1024)} KB` : 'expired'}</dd>
-          ${meta.allowWrite?.length ? `<dt>whitelist</dt><dd>${esc(meta.allowWrite.join(', '))}</dd>` : ''}
-          ${meta.verifyCmd ? `<dt>verify</dt><dd>${esc(meta.verifyCmd)}</dd>` : ''}
-          ${st.lastError ? `<dt>error</dt><dd class="text-err">${esc(st.lastError)}</dd>` : ''}
-        </dl>
-      `;
-    }
+      if (opts.length === 0) {
+        opts.push('<option value="" selected>—</option>');
+      }
+      return opts.join('');
+    };
+
+    const disabledAttr = ui.mutating || (enabledModels.length === 0 && !defaultId && !workerId) ? 'disabled' : '';
 
     return `
-      <div class="worker-drawer">
-        <div class="drawer-tabs">
-          <button type="button" class="drawer-tab ${ui.detailTab === 'events' ? 'is-active' : ''}" data-action="detail-tab" data-dtab="events">${esc(t('detailEvents'))}</button>
-          <button type="button" class="drawer-tab ${ui.detailTab === 'diff' ? 'is-active' : ''}" data-action="detail-tab" data-dtab="diff">${esc(t('detailDiff'))}</button>
-          <button type="button" class="drawer-tab ${ui.detailTab === 'info' ? 'is-active' : ''}" data-action="detail-tab" data-dtab="info">${esc(t('detailInfo'))}</button>
-        </div>
-        <div class="drawer-body">${bodyHtml}</div>
-      </div>
+      <section class="assign" aria-label="${esc(t('assignTitle'))}">
+        <label class="assign-label" for="assign-reviewer">${esc(t('assignReviewer'))}</label>
+        <select
+          id="assign-reviewer"
+          class="select"
+          data-action="assign-reviewer"
+          data-focus-key="assign-reviewer"
+          ${disabledAttr}
+        >${buildOptions(defaultId)}</select>
+        <label class="assign-label" for="assign-worker">${esc(t('assignWorker'))}</label>
+        <select
+          id="assign-worker"
+          class="select"
+          data-action="assign-worker"
+          data-focus-key="assign-worker"
+          ${disabledAttr}
+        >${buildOptions(workerId)}</select>
+      </section>
     `;
   }
 
-  function renderWorkersTab() {
-    const s = ui.workerSummary || {};
-    const bar = `
-      <div class="worker-toolbar">
-        <div class="worker-counts tabular-nums">
-          <span class="count-chip"><span class="dot dot-pulse"></span>${esc(t('runningLabel'))} ${esc(s.running || 0)}</span>
-          <span class="count-chip"><span class="dot dot-ok"></span>${esc(t('idleLabel'))} ${esc(s.idle || 0)}</span>
-          ${s.failed ? `<span class="count-chip"><span class="dot dot-err"></span>${esc(t('failedLabel'))} ${esc(s.failed)}</span>` : ''}
-        </div>
-        <label class="checkbox-inline">
-          <input type="checkbox" data-action="toggle-show-closed" ${ui.showClosed ? 'checked' : ''} />
-          <span>${esc(t('showClosed'))}</span>
-        </label>
-      </div>
-    `;
-
-    if (ui.workers.length === 0) {
-      return `${bar}<div class="empty-card">${esc(t('emptyWorkers'))}</div>`;
+  function formatPingMetaInfo(modelId) {
+    const info = ui.pingResults[modelId];
+    if (!info) return null;
+    if (info.status === 'testing') {
+      return {
+        html: `<span>${esc(t('testing'))}</span>`,
+        plain: t('testing'),
+      };
     }
-
-    const cards = ui.workers
-      .map((job) => {
-        const tel = job.telemetry || {};
-        const isSelected = ui.selectedJobId === job.jobId;
-        const statusKey = `status_${job.effectiveStatus}`;
-        const statusLabel = t(statusKey);
-        const speedStr =
-          tel.tokPerSec != null
-            ? `${tel.tokPerSec} t/s`
-            : tel.ttftMs != null
-              ? `TTFT ${formatDuration(tel.ttftMs)}`
-              : '—';
-
-        return `
-          <article class="worker-card ${isSelected ? 'is-selected' : ''} is-${esc(job.effectiveStatus)}">
-            <div class="worker-top" data-action="select-worker" data-id="${esc(job.jobId)}">
-              <div class="worker-ident">
-                <span class="dot ${statusDotClass(job.effectiveStatus)}" aria-hidden="true"></span>
-                <span class="worker-title truncate" title="${esc(job.title)}">${esc(job.title)}</span>
-                <span class="pill">${esc(statusLabel)}</span>
-                <span class="pill mono harness-pill is-${esc(job.harness || 'pi')}">${esc(formatHarnessShort(job.harness))}</span>
-                <span class="pill mono">${esc(job.preset || 'worker')}</span>
-              </div>
-              <div class="worker-actions">
-                ${
-                  job.effectiveStatus === 'running'
-                    ? `<button type="button" class="btn-ghost tone-err" data-action="stop-worker" data-id="${esc(job.jobId)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('stopBtn'))}</button>`
-                    : ''
-                }
-                ${
-                  job.effectiveStatus !== 'closed' && job.effectiveStatus !== 'running'
-                    ? `<button type="button" class="btn-ghost" data-action="close-worker" data-id="${esc(job.jobId)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('closeBtn'))}</button>`
-                    : ''
-                }
-              </div>
-            </div>
-            <div class="worker-sub mono truncate">
-              <span>${esc(job.jobId)}</span>
-              <span>·</span>
-              <span>${esc(job.model || '—')}</span>
-              ${job.diffSummary?.filesChanged ? `<span>· ${esc(job.diffSummary.filesChanged)} files (+${esc(job.diffSummary.insertions)}/-${esc(job.diffSummary.deletions)})</span>` : ''}
-            </div>
-            <div class="worker-metrics tabular-nums">
-              <span class="metric-pill" title="${esc(t('metricTurns'))}">T:${esc(tel.runTurns ?? tel.turns ?? 0)}${tel.maxTurns ? `/${esc(tel.maxTurns)}` : ''}${tel.turns && tel.runTurns != null && tel.turns > tel.runTurns ? ` (Σ${esc(tel.turns)})` : ''}</span>
-              <span class="metric-pill" title="${esc(t('metricCtx'))}">Ctx:${esc(formatContextK(tel.peakContextTokens))}</span>
-              <span class="metric-pill" title="${esc(t('metricCache'))}">Cache:${esc(formatPct(tel.cacheHitRate))}</span>
-              <span class="metric-pill" title="${esc(t('metricSpeed'))}">${esc(speedStr)}</span>
-              <span class="metric-pill" title="${esc(t('metricCost'))}">${esc(formatUsd(tel.costUsd))}</span>
-              ${
-                job.verification
-                  ? `<span class="pill ${job.verification.ok ? 'tone-ok' : 'tone-err'}">${esc(job.verification.ok ? t('verifyPass') : t('verifyFail'))}</span>`
-                  : ''
-              }
-            </div>
-            ${
-              job.alert
-                ? `<div class="worker-alert is-${esc(job.alert.level || 'warn')}">${esc(job.alert.message || job.alert.code)}</div>`
-                : ''
-            }
-            ${renderWorkerDetailDrawer(job)}
-          </article>
-        `;
-      })
-      .join('');
-
-    return `${bar}<div class="cards-list">${cards}</div>`;
+    if (info.status === 'ok') {
+      const sec = info.durationMs != null ? (Number(info.durationMs) / 1000).toFixed(1) : '—';
+      const detail = t('pingDetailOk', {
+        thinking: info.thinking || 'min',
+        inTok: info.inputTokens ?? 0,
+        outTok: info.outputTokens ?? 0,
+        sec,
+        cost: formatUsd(info.costUsd),
+      });
+      return {
+        html: `<span class="meta-ok tabular-nums">✓ ${esc(sec)}s</span>`,
+        plain: detail,
+      };
+    }
+    const detail = t('pingDetailFail', { error: info.error || 'unknown error' });
+    return {
+      html: `<span class="meta-err">✗ ${esc(t('pingFailShort'))}</span>`,
+      plain: detail,
+    };
   }
 
-  // ---------- Tab 2: Models & Runtimes ----------
-  function renderToggle(model) {
-    return `
-      <button
-        type="button"
-        role="switch"
-        aria-checked="${model.enabled ? 'true' : 'false'}"
-        aria-label="${esc(t('toggleModelAria', { name: model.name || model.id }))}"
-        data-action="toggle-enabled"
-        data-id="${esc(model.id)}"
-        class="toggle-btn"
-        ${ui.mutating ? 'disabled' : ''}
-      ><span class="toggle-knob"></span></button>
-    `;
-  }
+  function renderExpandedModelPanel(m) {
+    const levels = Array.isArray(m.supportedLevels) ? m.supportedLevels : [];
+    const activeLevel = m.effectiveThinking || m.thinking || null;
+    const roles = Array.isArray(m.roles) ? m.roles : [];
+    const presets = i18n().PRESET_ROLES || [];
+    const customRoles = roles.filter((r) => !presets.includes(r));
+    const isTesting = ui.pingResults[m.id]?.status === 'testing';
 
-  function renderEffortControl(model) {
-    const levels = Array.isArray(model.supportedLevels) ? model.supportedLevels : [];
-    if (levels.length === 0) return '';
-    const activeLevel = model.effectiveThinking || model.thinking || null;
+    const effortHtml =
+      levels.length > 0
+        ? `
+          <div class="kv panel-effort-row">
+            <span class="kv-label">${esc(t('effortLabel'))}</span>
+            <div class="effort-group" role="group" aria-label="${esc(displayName(m))} ${esc(t('effortLabel'))}">
+              ${levels
+                .map((lv) => {
+                  const active = activeLevel === lv;
+                  const label = lv === 'medium' ? 'med' : lv;
+                  return `
+                    <button
+                      type="button"
+                      class="effort-btn ${active ? 'is-active' : ''}"
+                      aria-pressed="${active ? 'true' : 'false'}"
+                      data-action="set-thinking-btn"
+                      data-id="${esc(m.id)}"
+                      data-level="${esc(lv)}"
+                      ${ui.mutating ? 'disabled' : ''}
+                    >${esc(label)}</button>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        `
+        : '';
 
-    const btns = levels
-      .map((lv) => {
-        const active = activeLevel === lv;
-        const label = lv === 'medium' ? 'med' : lv;
+    const presetButtons = presets
+      .map((preset) => {
+        const active = roles.includes(preset);
         return `
           <button
             type="button"
-            data-action="set-thinking"
-            data-id="${esc(model.id)}"
-            data-level="${esc(lv)}"
-            class="effort-btn mono ${active ? 'active' : ''}"
+            class="role-preset-btn ${active ? 'is-active' : ''}"
+            aria-pressed="${active ? 'true' : 'false'}"
+            data-action="toggle-role"
+            data-id="${esc(m.id)}"
+            data-role="${esc(preset)}"
             ${ui.mutating ? 'disabled' : ''}
-          >${esc(label)}</button>
+          >${active ? '✓ ' : '+ '}${esc(i18n().formatRole(preset))}</button>
+        `;
+      })
+      .join('');
+
+    const customButtons = customRoles
+      .map((role) => {
+        const display = i18n().formatRole(role);
+        return `
+          <button
+            type="button"
+            class="role-preset-btn is-active"
+            data-action="remove-role"
+            data-id="${esc(m.id)}"
+            data-role="${esc(role)}"
+            aria-label="${esc(t('removeTagAria', { tag: display }))}"
+            ${ui.mutating ? 'disabled' : ''}
+          >${esc(display)} ×</button>
         `;
       })
       .join('');
 
     return `
-      <div class="effort-group" role="group" title="${esc(t('effortLabel'))}" aria-label="${esc(model.name || model.id)} ${esc(t('effortLabel'))}">
-        ${btns}
-      </div>
-    `;
-  }
-
-  function renderRoleEditor(model) {
-    if (ui.editingRolesModelId !== model.id) return '';
-    const roles = Array.isArray(model.roles) ? model.roles : [];
-    const presets = i18n().PRESET_ROLES;
-
-    return `
-      <div class="role-editor">
-        <div class="role-editor-presets">
-          ${presets
-            .map((preset) => {
-              const active = roles.includes(preset);
-              return `
-                <button
-                  type="button"
-                  class="role-chip role-chip-btn ${active ? 'is-active' : ''}"
-                  data-action="toggle-role"
-                  data-id="${esc(model.id)}"
-                  data-role="${esc(preset)}"
-                  ${ui.mutating ? 'disabled' : ''}
-                >${active ? '✓ ' : '+ '}${esc(i18n().formatRole(preset))}</button>
-              `;
-            })
-            .join('')}
+      <div class="mcard-panel" id="mcard-panel-${esc(safeDomId(m.id))}">
+        <div class="panel">
+          <div class="panel-actions">
+            <button
+              type="button"
+              class="btn-ghost"
+              data-action="ping-model"
+              data-id="${esc(m.id)}"
+              ${isTesting ? 'disabled' : ''}
+            >${esc(isTesting ? t('testing') : t('testConnAction'))}</button>
+            <button
+              type="button"
+              class="btn-ghost"
+              data-action="copy-id"
+              data-id="${esc(m.id)}"
+            >${esc(t('copyId'))}</button>
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="btn-danger-ghost"
+              data-action="disable-model"
+              data-id="${esc(m.id)}"
+              ${ui.mutating ? 'disabled' : ''}
+            >${esc(t('disableModel'))}</button>
+          </div>
+          ${effortHtml}
+          <div class="kv">
+            <span class="kv-label">${esc(t('tagsLabel'))}</span>
+            <div class="role-editor">
+              <div class="role-presets">${presetButtons}${customButtons}</div>
+              <form class="role-form" data-role-form="${esc(m.id)}">
+                <input
+                  type="text"
+                  class="role-input"
+                  name="role"
+                  maxlength="32"
+                  data-focus-key="role-in:${esc(m.id)}"
+                  placeholder="${esc(t('addTagPlaceholder'))}"
+                  autocomplete="off"
+                />
+                <button type="submit" class="btn-ghost" ${ui.mutating ? 'disabled' : ''}>${esc(t('addTagBtn'))}</button>
+              </form>
+            </div>
+          </div>
+          <div class="kv">
+            <span class="kv-label">${esc(t('idLabel'))}</span>
+            <span class="kv-val kv-id mono" data-model-id-text="${esc(m.id)}">${esc(m.id)}</span>
+          </div>
         </div>
-        <form class="role-editor-form" data-role-form="${esc(model.id)}">
-          <input
-            type="text"
-            class="role-input"
-            name="role"
-            maxlength="32"
-            placeholder="${esc(t('addTagPlaceholder'))}"
-            autocomplete="off"
-          />
-          <button type="submit" class="btn btn-compact" ${ui.mutating ? 'disabled' : ''}>${esc(t('addTagBtn'))}</button>
-        </form>
       </div>
     `;
   }
@@ -910,107 +1159,144 @@
     const defaultId = ui.data?.defaultReviewer || null;
     const workerId = ui.data?.defaultWorker || null;
 
-    return enabledModels
+    const cardsHtml = enabledModels
       .map((m) => {
         const isDefault = m.id === defaultId || Boolean(m.isDefault);
         const isWorker = m.id === workerId || Boolean(m.isDefaultWorker);
-        const dotClass = isModelReady(m) ? 'dot-ok' : 'dot-err';
+        const expanded = ui.expandedModelId === m.id;
+        const pingInfo = ui.pingResults[m.id];
+        const isTesting = pingInfo?.status === 'testing';
+
+        const dotClass = isTesting
+          ? 'dot-pulse'
+          : m.authHint
+            ? 'dot-warn'
+            : isModelReady(m)
+              ? 'dot-ok'
+              : 'dot-err';
+        const dotTitle = m.authHint || '';
+
+        const levels = Array.isArray(m.supportedLevels) ? m.supportedLevels : [];
+        const activeLevel = m.effectiveThinking || m.thinking || levels[0] || '';
+        const thinkingSelectHtml =
+          levels.length > 0
+            ? `
+              <select
+                class="chip-select"
+                data-action="set-thinking"
+                data-id="${esc(m.id)}"
+                data-focus-key="th:${esc(m.id)}"
+                title="${esc(t('effortLabel'))}"
+                aria-label="${esc(displayName(m))} ${esc(t('effortLabel'))}"
+                ${ui.mutating ? 'disabled' : ''}
+              >
+                ${levels
+                  .map((lv) => {
+                    const label = lv === 'medium' ? 'med' : lv;
+                    return `<option value="${esc(lv)}" ${activeLevel === lv ? 'selected' : ''}>${esc(label)}</option>`;
+                  })
+                  .join('')}
+              </select>
+            `
+            : '';
+
         const ctxVal = formatContextK(m.contextWindow);
         const costStr = formatCost(m.cost);
         const free = Boolean(m.isFree) || isFreeCost(m.cost);
-        const roles = Array.isArray(m.roles) ? m.roles : [];
-        const editing = ui.editingRolesModelId === m.id;
+        const displayCost = costStr || (free ? t('free') : '');
 
-        const tagsHtml = roles
-          .map((role) => {
-            const display = i18n().formatRole(role);
-            return `
-              <span class="role-chip">
-                <span>${esc(display)}</span>
-                ${
-                  editing
-                    ? `<button type="button" class="role-remove-btn" data-action="remove-role" data-id="${esc(m.id)}" data-role="${esc(role)}" aria-label="${esc(t('removeTagAria', { tag: display }))}">×</button>`
-                    : ''
-                }
-              </span>
-            `;
-          })
-          .join('');
+        const metaHtmlParts = [esc(providerLabel(m))];
+        const metaPlainParts = [providerLabel(m)];
+
+        if (ctxVal && ctxVal !== '—') {
+          metaHtmlParts.push(`<span class="tabular-nums">${esc(ctxVal)}</span>`);
+          metaPlainParts.push(`${t('ctxPrefix')} ${ctxVal}`);
+        }
+        if (displayCost) {
+          metaHtmlParts.push(
+            free
+              ? `<span class="meta-ok">${esc(displayCost)}</span>`
+              : `<span class="tabular-nums">${esc(displayCost)}</span>`
+          );
+          metaPlainParts.push(displayCost);
+        }
+        if (m.authHint) {
+          metaHtmlParts.push(`<span class="meta-warn">${esc(t('loginNeeded'))}</span>`);
+          metaPlainParts.push(m.authHint);
+        }
+
+        const pingMeta = formatPingMetaInfo(m.id);
+        if (pingMeta) {
+          metaHtmlParts.push(pingMeta.html);
+          metaPlainParts.push(pingMeta.plain);
+        }
+
+        const roles = Array.isArray(m.roles) ? m.roles : [];
+        let tagsRowHtml = '';
+        if (roles.length > 0) {
+          const shown = roles.slice(0, 3);
+          const overflow = roles.length - shown.length;
+          tagsRowHtml = `
+            <div class="mcard-tags">
+              ${shown.map((r) => `<span class="role-chip">${esc(i18n().formatRole(r))}</span>`).join('')}
+              ${overflow > 0 ? `<span class="role-chip role-chip-more tabular-nums">+${overflow}</span>` : ''}
+            </div>
+          `;
+        }
+
+        const pingBtnStateClass = isTesting
+          ? 'is-spinning is-testing'
+          : pingInfo?.status === 'ok'
+            ? 'is-ok'
+            : pingInfo?.status === 'fail'
+              ? 'is-err'
+              : '';
 
         return `
-          <article class="model-card ${isDefault || isWorker ? 'is-default' : ''}">
-            <div class="card-top">
-              <div class="card-ident">
-                <span class="dot ${dotClass}" aria-hidden="true"></span>
-                <span class="model-name">${esc(m.name || m.id)}</span>
-                <span class="pill mono harness-pill is-${esc(m.harness || 'pi')}">${esc(formatHarnessTag(m))}</span>
-                ${m.authHint ? `<span class="pill pill-badge tone-warn" title="${esc(m.authHint)}">${esc(t('loginNeeded'))}</span>` : ''}
-                ${isDefault ? `<span class="pill pill-badge tone-primary">${esc(t('defaultBadge'))}</span>` : ''}
-                ${isWorker ? `<span class="pill pill-badge tone-ok">${esc(t('workerBadge'))}</span>` : ''}
-                ${renderPingBadge(m.id)}
-                <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
-              </div>
-              <div class="card-right tabular-nums">
-                <span class="meta-num" title="${esc(`${t('ctxPrefix')} ${ctxVal} · ${t('syncedFromMagpie')}`)}">${esc(ctxVal)}</span>
-                ${costStr ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(costStr)}</span>` : ''}
-                <button
-                  type="button"
-                  class="btn-ghost btn-ping-mini"
-                  data-action="ping-model"
-                  data-id="${esc(m.id)}"
-                  title="${esc(t('testModelTitle', { name: m.name || m.id }))}"
-                  ${ui.pingResults[m.id]?.status === 'testing' ? 'disabled' : ''}
-                >${esc(ui.pingResults[m.id]?.status === 'testing' ? '…' : t('testModelCardBtn'))}</button>
-                ${
-                  !isDefault
-                    ? `<button type="button" class="btn-ghost" data-action="set-default" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setDefault'))}</button>`
-                    : ''
-                }
-                ${
-                  !isWorker
-                    ? `<button type="button" class="btn-ghost" data-action="set-worker" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setWorker'))}</button>`
-                    : ''
-                }
-                ${renderToggle(m)}
-              </div>
+          <article class="mcard" data-expanded="${expanded ? 'true' : 'false'}" data-model-id="${esc(m.id)}">
+            <span class="mcard-dot dot ${dotClass}" ${dotTitle ? `title="${esc(dotTitle)}"` : ''} aria-hidden="true"></span>
+            <button type="button" class="mcard-name" data-action="toggle-expand" data-id="${esc(m.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
+              <span class="name" title="${esc(m.id)}">${esc(displayName(m))}</span>
+              ${isDefault ? `<span class="mark" title="${esc(t('markReviewerTitle'))}">${esc(t('markReviewer'))}</span>` : ''}
+              ${isWorker ? `<span class="mark" title="${esc(t('markWorkerTitle'))}">${esc(t('markWorker'))}</span>` : ''}
+            </button>
+            <div class="mcard-ctl">
+              <button
+                type="button"
+                class="icon-btn mcard-ping-btn ${pingBtnStateClass}"
+                data-action="ping-model"
+                data-id="${esc(m.id)}"
+                title="${esc(t('testModelTitle', { name: displayName(m) }))}"
+                aria-label="${esc(t('testModelTitle', { name: displayName(m) }))}"
+                ${isTesting ? 'disabled' : ''}
+              >${isTesting ? SPINNER_SVG : BOLT_SVG}</button>
+              ${thinkingSelectHtml}
+              <button
+                type="button"
+                class="icon-btn mcard-expand-btn"
+                data-action="toggle-expand"
+                data-id="${esc(m.id)}"
+                data-focus-key="exp:${esc(m.id)}"
+                aria-expanded="${expanded ? 'true' : 'false'}"
+                aria-controls="mcard-panel-${esc(safeDomId(m.id))}"
+                title="${esc(expanded ? t('collapse') : t('expand'))}"
+                aria-label="${esc(expanded ? t('collapse') : t('expand'))}"
+              >${CHEVRON_SVG}</button>
             </div>
-
-            <div class="card-bottom">
-              <div class="roles-inline">
-                ${tagsHtml}
-                <button
-                  type="button"
-                  class="role-edit-toggle"
-                  data-action="toggle-role-editor"
-                  data-id="${esc(m.id)}"
-                >${esc(editing ? t('doneTags') : roles.length ? '+' : `+ ${t('editTags')}`)}</button>
-              </div>
-              ${renderEffortControl(m)}
-            </div>
-
-            ${renderRoleEditor(m)}
+            <div class="mcard-meta" title="${esc(metaPlainParts.join(' · '))}">${metaHtmlParts.join(' · ')}</div>
+            ${tagsRowHtml}
+            ${expanded ? renderExpandedModelPanel(m) : ''}
           </article>
         `;
       })
       .join('');
+
+    return `<div class="mcards">${cardsHtml}</div>`;
   }
 
-  function isModelFoldedByDefault(m) {
-    return Boolean(m.isMirror || m.providerHidden || m.ready === false);
-  }
-
-  function formatProviderKeyLabel(providerKey) {
-    const idx = String(providerKey || '').indexOf('::');
-    if (idx <= 0) return String(providerKey || '');
-    const h = providerKey.slice(0, idx);
-    const p = providerKey.slice(idx + 2);
-    const hLabel = h === 'opencode' ? 'OpenCode' : h === 'zcode' ? 'ZCode' : 'Pi';
-    return `${hLabel} · ${p}`;
-  }
-
-  function renderOtherModels(disabledModels, enabledCount) {
+  function renderAddModelsDrawer(disabledModels, enabledCount) {
     if (disabledModels.length === 0) return '';
-    const isOpen = ui.otherModelsOpen || enabledCount === 0;
+    const isOpen = ui.addModelsOpen || enabledCount === 0;
     const query = ui.modelSearch.trim().toLowerCase();
 
     const visiblePool = disabledModels.filter((m) => !isModelFoldedByDefault(m));
@@ -1023,7 +1309,7 @@
       if (ui.modelFilter === 'zcode' && m.harness !== 'zcode') return false;
       if (ui.modelFilter === 'free' && !(m.isFree || isFreeCost(m.cost))) return false;
       if (query) {
-        const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.harness || ''}`.toLowerCase();
+        const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.channel || ''} ${providerLabel(m)} ${m.harness || ''}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
@@ -1073,94 +1359,134 @@
     const groupsHtml =
       sortedGroups.length === 0
         ? hiddenMatches > 0
-          ? `<div class="drawer-empty">
+          ? `<div class="empty-card">
               <span>${esc(t('hiddenSearchMatches', { count: hiddenMatches }))}</span>
-              <button type="button" class="btn-inline-link" data-action="toggle-show-mirrors">${esc(t('showAllAction'))}</button>
+              <button type="button" class="btn-inline-link" data-action="show-folded-all">${esc(t('showAllAction'))}</button>
             </div>`
-          : `<div class="drawer-empty">${esc(t('noMatchingModels'))}</div>`
+          : `<div class="empty-card">${esc(t('noMatchingModels'))}</div>`
         : sortedGroups
             .map((g) => {
               const sortedModels = [...g.models].sort((a, b) => {
                 const aFree = a.isFree || isFreeCost(a.cost) ? 0 : 1;
                 const bFree = b.isFree || isFreeCost(b.cost) ? 0 : 1;
                 if (aFree !== bFree) return aFree - bFree;
-                return String(a.name || a.id).localeCompare(String(b.name || b.id));
+                return displayName(a).localeCompare(displayName(b));
               });
+
+              const groupLabel = providerLabel(g.models[0] || { harness: g.harness, provider: g.provider });
+              const groupOpen = autoExpandGroups || ui.openProviderGroups.has(g.key);
+              const muteNext = g.providerHidden ? '0' : '1';
+              const muteLabel = g.providerHidden ? t('unmuteProviderBtn') : t('muteProviderBtn');
+              const muteTitle = g.providerHidden
+                ? t('unmuteProviderTitle', { provider: groupLabel })
+                : t('muteProviderTitle', { provider: groupLabel });
+
               const rows = sortedModels
                 .map((m) => {
                   const ctxVal = formatContextK(m.contextWindow);
                   const costStr = formatCost(m.cost);
                   const free = Boolean(m.isFree) || isFreeCost(m.cost);
                   const displayCost = costStr || (free ? t('free') : '');
-                  const mirrorBadge = m.isMirror
-                    ? `<span class="pill pill-badge tone-muted" title="${esc(
-                        m.canonicalId ? t('mirrorCanonicalTip', { id: m.canonicalId }) : ''
-                      )}">${esc(
-                        m.mirrorReason === 'reflexive_proxy'
-                          ? t('reflexiveProxyBadge')
-                          : t('mirrorBadge')
-                      )}</span>`
-                    : '';
-                  const unreadyBadge =
-                    !m.authHint && m.ready === false
-                      ? `<span class="pill pill-badge tone-warn">${esc(t('offlineBadge'))}</span>`
-                      : '';
+                  const metaShort = [ctxVal !== '—' ? ctxVal : '', displayCost].filter(Boolean).join(' · ');
+
+                  // At most ONE muted suffix per spec §4.4.5
+                  let suffixText = '';
+                  let suffixTip = '';
+                  if (m.isMirror) {
+                    suffixText =
+                      m.mirrorReason === 'reflexive_proxy'
+                        ? t('reflexiveProxySuffix')
+                        : t('mirrorSuffix');
+                    suffixTip = m.canonicalId ? t('mirrorCanonicalTip', { id: m.canonicalId }) : '';
+                  } else if (m.authHint) {
+                    suffixText = t('loginNeeded');
+                    suffixTip = m.authHint;
+                  } else if (m.ready === false) {
+                    suffixText = t('offline');
+                  } else if (m.providerHidden) {
+                    suffixText = t('mutedSuffix');
+                  }
+
+                  const rowTitle = [displayName(m), metaShort, suffixTip || m.id]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                  const pingInfo = ui.pingResults[m.id];
+                  const isTesting = pingInfo?.status === 'testing';
+                  let pingIcon = BOLT_SVG;
+                  let pingClass = '';
+                  let pingTitle = t('testModelTitle', { name: displayName(m) });
+                  if (isTesting) {
+                    pingIcon = SPINNER_SVG;
+                    pingClass = 'is-spinning is-testing';
+                    pingTitle = t('testing');
+                  } else if (pingInfo?.status === 'ok') {
+                    const sec =
+                      pingInfo.durationMs != null
+                        ? (Number(pingInfo.durationMs) / 1000).toFixed(1)
+                        : '—';
+                    pingIcon = '✓';
+                    pingClass = 'is-ok';
+                    pingTitle = t('pingDetailOk', {
+                      thinking: pingInfo.thinking || 'min',
+                      inTok: pingInfo.inputTokens ?? 0,
+                      outTok: pingInfo.outputTokens ?? 0,
+                      sec,
+                      cost: formatUsd(pingInfo.costUsd),
+                    });
+                  } else if (pingInfo?.status === 'fail') {
+                    pingIcon = '✗';
+                    pingClass = 'is-err';
+                    pingTitle = t('pingDetailFail', { error: pingInfo.error || 'unknown error' });
+                  }
+
+                  const foldedClass = isModelFoldedByDefault(m) ? 'is-folded' : '';
 
                   return `
-                    <div class="other-model-row ${m.isMirror || m.providerHidden || m.ready === false ? 'is-folded-item' : ''}">
-                      <div class="other-model-left">
-                        <span class="other-name">${esc(m.name || m.id)}</span>
-                        ${m.authHint ? `<span class="pill pill-badge tone-warn" title="${esc(m.authHint)}">${esc(t('loginNeeded'))}</span>` : ''}
-                        ${unreadyBadge}
-                        ${mirrorBadge}
-                        ${renderPingBadge(m.id)}
-                        <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
+                    <div class="orow ${foldedClass}">
+                      <div class="orow-main">
+                        <span class="orow-name" title="${esc(rowTitle)}">
+                          ${esc(displayName(m))}${suffixText ? `<span class="orow-suffix"> · ${esc(suffixText)}</span>` : ''}
+                        </span>
+                        ${metaShort ? `<span class="orow-meta tabular-nums">${esc(metaShort)}</span>` : ''}
                       </div>
-                      <div class="other-model-right tabular-nums">
-                        <span class="meta-num">${esc(ctxVal)}</span>
-                        ${displayCost ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(displayCost)}</span>` : ''}
-                        <button
-                          type="button"
-                          class="btn-ghost btn-ping-mini"
-                          data-action="ping-model"
-                          data-id="${esc(m.id)}"
-                          title="${esc(t('testModelTitle', { name: m.name || m.id }))}"
-                          ${ui.pingResults[m.id]?.status === 'testing' ? 'disabled' : ''}
-                        >${esc(ui.pingResults[m.id]?.status === 'testing' ? '…' : t('testModelBtn'))}</button>
-                        ${renderToggle(m)}
-                      </div>
+                      <button
+                        type="button"
+                        class="icon-btn orow-ping ${pingClass}"
+                        data-action="ping-model"
+                        data-id="${esc(m.id)}"
+                        title="${esc(pingTitle)}"
+                        aria-label="${esc(pingTitle)}"
+                        ${isTesting ? 'disabled' : ''}
+                      >${pingIcon}</button>
+                      <button
+                        type="button"
+                        class="btn-ghost orow-enable"
+                        data-action="enable-model"
+                        data-id="${esc(m.id)}"
+                        ${ui.mutating ? 'disabled' : ''}
+                      >+ ${esc(t('enableModel'))}</button>
                     </div>
                   `;
                 })
                 .join('');
 
-              const hLabel =
-                g.harness === 'opencode' ? 'OpenCode' : g.harness === 'zcode' ? 'ZCode' : 'Pi';
-              const groupOpen = autoExpandGroups || ui.openProviderGroups.has(g.key);
-              const muteNext = g.providerHidden ? '0' : '1';
-              const muteLabel = g.providerHidden ? t('unmuteProviderBtn') : t('muteProviderBtn');
-              const muteTitle = g.providerHidden
-                ? t('unmuteProviderTitle', { provider: `${hLabel}/${g.provider}` })
-                : t('muteProviderTitle', { provider: `${hLabel}/${g.provider}` });
-
               return `
-                <details class="provider-group ${g.providerHidden ? 'is-muted-group' : ''}" data-provider-group="${esc(g.key)}" ${groupOpen ? 'open' : ''}>
-                  <summary class="provider-group-header">
-                    <span class="provider-caret" aria-hidden="true"></span>
-                    <span class="pill mono harness-pill is-${esc(g.harness)}">${esc(hLabel)}</span>
-                    <span class="provider-group-name mono truncate" title="${esc(g.provider)}">${esc(g.provider)}</span>
-                    ${g.providerHidden ? `<span class="pill pill-badge tone-muted">${esc(t('mutedBadge'))}</span>` : ''}
-                    <span class="provider-group-count tabular-nums">${esc(g.models.length)}</span>
+                <details class="pgroup ${g.providerHidden ? 'is-muted' : ''}" data-provider-group="${esc(g.key)}" ${groupOpen ? 'open' : ''}>
+                  <summary class="pgroup-summary">
+                    <span class="drawer-caret" aria-hidden="true">${CARET_RIGHT_SVG}</span>
+                    <span class="pgroup-name" title="${esc(groupLabel)}">${esc(groupLabel)}</span>
+                    <span class="pgroup-count tabular-nums">${esc(g.models.length)}</span>
                     <button
                       type="button"
-                      class="provider-mute-btn"
+                      class="pgroup-mute"
                       data-action="toggle-provider-hidden"
                       data-provider-key="${esc(g.key)}"
                       data-hidden="${muteNext}"
                       title="${esc(muteTitle)}"
                     >${esc(muteLabel)}</button>
                   </summary>
-                  <div class="other-models-list">${rows}</div>
+                  <div class="pgroup-list">${rows}</div>
                 </details>
               `;
             })
@@ -1174,196 +1500,554 @@
       { id: 'free', label: t('filterFree') },
     ];
 
-    const summaryLabel =
-      foldedCount > 0 && !ui.showAllMirrors
-        ? t('otherModelsFolded', { count: visiblePool.length, folded: foldedCount })
-        : t('otherModels', { count: disabledModels.length });
-
     const mutedProviders = Array.isArray(ui.data?.hiddenProviders) ? ui.data.hiddenProviders : [];
     const mutedStripHtml =
       mutedProviders.length > 0 && !ui.showAllMirrors
         ? `
-          <div class="muted-providers-bar">
-            <span class="muted-providers-label">${esc(t('mutedProvidersLabel'))}</span>
+          <div class="muted-bar">
+            <span class="muted-label">${esc(t('mutedProvidersLabel'))}</span>
             ${mutedProviders
-              .map(
-                (pk) => `
+              .map((pk) => {
+                const label = providerKeyLabel(pk);
+                return `
                   <button
                     type="button"
-                    class="muted-provider-chip mono"
+                    class="muted-chip"
                     data-action="toggle-provider-hidden"
                     data-provider-key="${esc(pk)}"
                     data-hidden="0"
-                    title="${esc(t('unmuteProviderTitle', { provider: formatProviderKeyLabel(pk) }))}"
-                  >${esc(formatProviderKeyLabel(pk))} ×</button>
-                `
-              )
+                    title="${esc(t('unmuteProviderTitle', { provider: label }))}"
+                  >${esc(label)} ×</button>
+                `;
+              })
               .join('')}
           </div>
         `
         : '';
 
+    const foldedCheckHtml =
+      foldedCount > 0
+        ? `
+          <label class="folded-check">
+            <input type="checkbox" data-action="toggle-show-mirrors" ${ui.showAllMirrors ? 'checked' : ''} />
+            <span>${esc(t('showFolded', { count: foldedCount }))}</span>
+          </label>
+        `
+        : '';
+
     return `
-      <section class="other-models-card">
-        <details class="pi-details" id="other-models-details" ${isOpen ? 'open' : ''}>
-          <summary>${esc(summaryLabel)}</summary>
-          <div class="model-filter-bar">
-            <div class="effort-group" role="group">
-              ${filters
-                .map(
-                  (f) => `<button type="button" class="effort-btn ${ui.modelFilter === f.id ? 'active' : ''}" data-action="set-model-filter" data-filter="${esc(f.id)}">${esc(f.label)}</button>`
-                )
-                .join('')}
-            </div>
-            ${
-              foldedCount > 0
-                ? `<button
+      <details class="drawer" id="add-models-details" ${isOpen ? 'open' : ''}>
+        <summary class="drawer-summary">
+          <span>${esc(t('addModels', { count: visiblePool.length }))}</span>
+          <span class="drawer-caret" aria-hidden="true">${CARET_RIGHT_SVG}</span>
+        </summary>
+        <div class="drawer-body">
+          <input
+            type="search"
+            id="model-search-input"
+            class="search-input"
+            data-focus-key="model-search"
+            value="${esc(ui.modelSearch)}"
+            placeholder="${esc(t('searchModelsPlaceholder'))}"
+            autocomplete="off"
+          />
+          <div class="filter-chips" role="group">
+            ${filters
+              .map(
+                (f) => `
+                  <button
                     type="button"
-                    class="effort-btn mirror-toggle-btn ${ui.showAllMirrors ? 'active' : ''}"
-                    data-action="toggle-show-mirrors"
-                    title="${esc(t('showMirrorsTitle'))}"
-                  >${esc(
-                    ui.showAllMirrors
-                      ? t('hideMirrorsBtn')
-                      : t('showMirrorsBtn', { count: foldedCount })
-                  )}</button>`
-                : ''
-            }
-            <input
-              type="search"
-              id="model-search-input"
-              class="model-search-input"
-              value="${esc(ui.modelSearch)}"
-              placeholder="${esc(t('searchModelsPlaceholder'))}"
-              autocomplete="off"
-            />
+                    class="filter-chip ${ui.modelFilter === f.id ? 'is-active' : ''}"
+                    aria-pressed="${ui.modelFilter === f.id ? 'true' : 'false'}"
+                    data-action="set-model-filter"
+                    data-filter="${esc(f.id)}"
+                  >${esc(f.label)}</button>
+                `
+              )
+              .join('')}
           </div>
-          <div class="provider-groups-list">${groupsHtml}</div>
+          ${groupsHtml}
+          ${foldedCheckHtml}
           ${mutedStripHtml}
-        </details>
-      </section>
+        </div>
+      </details>
     `;
   }
 
-  function renderRuntimePresets() {
+  function renderRuntimePresetsDrawer() {
     const presets = Array.isArray(ui.data?.presets) ? ui.data.presets : [];
     if (presets.length === 0) return '';
     const cliTools = presets[0]?.optionalCliTools || [];
+
     return `
-      <section class="presets-section">
-        <div class="section-heading">
-          <span>${esc(t('runtimesTitle'))}</span>
-          ${cliTools.length ? `<span class="mono muted-note">${esc(t('cliToolsLabel'))}: ${esc(cliTools.join(', '))}</span>` : ''}
+      <details class="drawer" id="presets-details" ${ui.presetsOpen ? 'open' : ''}>
+        <summary class="drawer-summary">
+          <span>${esc(t('runtimesCount', { count: presets.length }))}</span>
+          <span class="drawer-caret" aria-hidden="true">${CARET_RIGHT_SVG}</span>
+        </summary>
+        <div class="drawer-body">
+          <div class="presets-list">
+            ${presets
+              .map((p) => {
+                const mode = [
+                  p.allowWrite ? t('readWrite') : t('readOnly'),
+                  p.allowWeb ? t('webBridge') : t('noNetwork'),
+                ].join(' · ');
+                return `
+                  <div class="preset-item">
+                    <div class="preset-head">
+                      <span class="preset-name">${esc(p.label)}</span>
+                      <span class="preset-mode">${esc(mode)}</span>
+                    </div>
+                    ${p.description ? `<div class="preset-desc">${esc(p.description)}</div>` : ''}
+                    ${p.tools?.length ? `<div class="preset-tools mono">${esc(p.tools.join(', '))}</div>` : ''}
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+          ${
+            cliTools.length
+              ? `<div class="host-tools-row">${esc(t('cliToolsLabel'))}: <span class="mono">${esc(cliTools.join(', '))}</span></div>`
+              : ''
+          }
         </div>
-        <div class="presets-grid">
-          ${presets
-            .map(
-              (p) => `
-            <div class="preset-card">
-              <div class="preset-top">
-                <span class="preset-name">${esc(p.label)}</span>
-                <span class="pill mono">${esc(p.id)}</span>
-                <span class="pill">${p.allowWrite ? 'rw' : 'ro'}</span>
-                ${p.allowWeb ? '<span class="pill tone-primary">web-bridge</span>' : ''}
-              </div>
-              <div class="preset-desc">${esc(p.description)}</div>
-              <div class="preset-tools mono">${esc((p.tools || []).join(', '))}</div>
-            </div>
-          `
-            )
-            .join('')}
-        </div>
-      </section>
+      </details>
     `;
   }
 
   function renderModelsTab(models) {
     const defaultId = ui.data?.defaultReviewer || null;
+    const workerId = ui.data?.defaultWorker || null;
+    const rank = (m) => {
+      if (m.id === defaultId || Boolean(m.isDefault)) return 0;
+      if (m.id === workerId || Boolean(m.isDefaultWorker)) return 1;
+      return 2;
+    };
     const enabledModels = models
       .filter((m) => m.enabled)
-      .sort((a, b) => {
-        const aDef = a.id === defaultId || Boolean(a.isDefault) ? 0 : 1;
-        const bDef = b.id === defaultId || Boolean(b.isDefault) ? 0 : 1;
-        return aDef - bDef;
-      });
+      .sort((a, b) => rank(a) - rank(b) || displayName(a).localeCompare(displayName(b)));
     const disabledModels = models.filter((m) => !m.enabled);
+    const { anyHarness } = computeHealthInfo(models);
+
+    const testBtnLabel = ui.testing
+      ? t('testAllProgress', { done: ui.testAllDone, total: ui.testAllTotal })
+      : t('testAll');
 
     return `
-      <main class="cards-list" aria-label="External Pi models">
+      <div id="panel-models" role="tabpanel" aria-labelledby="tab-models" class="sec">
+        ${renderAssignmentsBar(enabledModels)}
+        <div class="sec-h">
+          <span>${esc(t('enabledSection'))} · <span class="tabular-nums">${enabledModels.length}</span></span>
+          <button
+            type="button"
+            class="btn-ghost tabular-nums"
+            data-action="test-conn"
+            title="${esc(t('testAllTitle'))}"
+            ${ui.testing || !anyHarness || enabledModels.length === 0 ? 'disabled' : ''}
+          >${esc(testBtnLabel)}</button>
+        </div>
         ${renderEnabledCards(enabledModels)}
-      </main>
-      ${renderOtherModels(disabledModels, enabledModels.length)}
-      ${renderRuntimePresets()}
+        ${renderAddModelsDrawer(disabledModels, enabledModels.length)}
+        ${renderRuntimePresetsDrawer()}
+      </div>
+    `;
+  }
+
+  // ---------- Tab 2: Workers ----------
+  function statusDotClass(status) {
+    if (status === 'running') return 'dot-pulse';
+    if (status === 'idle' || status === 'completed') return 'dot-ok';
+    if (status === 'failed' || status === 'orphaned') return 'dot-err';
+    return 'dot-muted';
+  }
+
+  function workerStatusToneClass(status) {
+    if (status === 'running') return 'is-running';
+    if (status === 'idle' || status === 'completed') return 'is-ok';
+    if (status === 'failed' || status === 'orphaned') return 'is-err';
+    return 'is-muted';
+  }
+
+  function formatTurnMetricsFallback(ev) {
+    const parts = [];
+    if (ev.turn != null) parts.push(`#${ev.turn}`);
+    const totalTok =
+      ev.totalTokens ??
+      (ev.inputTokens != null || ev.outputTokens != null
+        ? Number(ev.inputTokens || 0) + Number(ev.outputTokens || 0)
+        : null);
+    if (totalTok != null && totalTok > 0) parts.push(`${formatContextK(totalTok)} tok`);
+    if (ev.durationMs != null) parts.push(formatDuration(ev.durationMs));
+    if (ev.costUsd != null && Number(ev.costUsd) > 0) parts.push(formatUsd(ev.costUsd));
+    return parts.join(' · ');
+  }
+
+  function renderWorkerDetailDrawer(job) {
+    if (ui.selectedJobId !== job.jobId) return '';
+    const detail = ui.selectedJobDetail;
+    const tel = job.telemetry || {};
+
+    let actionBtnHtml = '';
+    if (job.effectiveStatus === 'running') {
+      const cKey = `stop:${job.jobId}`;
+      const confirming = ui.confirmKey === cKey;
+      actionBtnHtml = `
+        <button
+          type="button"
+          class="btn-danger-ghost ${confirming ? 'is-confirming' : ''}"
+          data-action="stop-worker"
+          data-id="${esc(job.jobId)}"
+          ${ui.mutating ? 'disabled' : ''}
+        >${esc(confirming ? t('confirmStop') : t('stopBtn'))}</button>
+      `;
+    } else if (job.effectiveStatus !== 'closed') {
+      const cKey = `close:${job.jobId}`;
+      const confirming = ui.confirmKey === cKey;
+      actionBtnHtml = `
+        <button
+          type="button"
+          class="${confirming ? 'btn-danger-ghost is-confirming' : 'btn-ghost'}"
+          data-action="close-worker"
+          data-id="${esc(job.jobId)}"
+          ${ui.mutating ? 'disabled' : ''}
+        >${esc(confirming ? t('confirmClose') : t('closeBtn'))}</button>
+      `;
+    }
+
+    let bodyHtml = '';
+    if (!detail || detail.jobId !== job.jobId) {
+      bodyHtml = `<div class="empty-card">${esc(t('loading'))}</div>`;
+    } else if (ui.detailTab === 'events') {
+      const events = Array.isArray(detail.recentEvents) ? detail.recentEvents : [];
+      if (events.length === 0) {
+        bodyHtml = `<div class="empty-card">${esc(t('noEvents'))}</div>`;
+      } else {
+        bodyHtml = `
+          <ul class="event-list">
+            ${events
+              .slice(-20)
+              .reverse()
+              .map((ev) => {
+                const baseType = ev.type || ev.kind || ev.event || 'event';
+                const label = ev.tool
+                  ? `${baseType}: ${ev.tool}${ev.isError ? ' (err)' : ''}`
+                  : baseType;
+                const summary =
+                  ev.summary ||
+                  ev.text ||
+                  ev.message ||
+                  ev.promptPreview ||
+                  ev.error ||
+                  (baseType === 'turn_metrics' ? formatTurnMetricsFallback(ev) : '');
+                return `
+                  <li class="event-row">
+                    <span class="event-time mono tabular-nums">${esc(formatClock(ev.ts))}</span>
+                    <span class="event-kind mono">${esc(label)}</span>
+                    ${summary ? `<span class="event-text" title="${esc(summary)}">${esc(summary)}</span>` : ''}
+                  </li>
+                `;
+              })
+              .join('')}
+          </ul>
+        `;
+      }
+    } else if (ui.detailTab === 'diff') {
+      const files = Array.isArray(detail.diff?.files) ? detail.diff.files : [];
+      if (files.length === 0) {
+        bodyHtml = `<div class="empty-card">${esc(t('noDiff'))}</div>`;
+      } else {
+        bodyHtml = `
+          <div class="diff-list">
+            ${
+              job.diffSummary?.filesChanged
+                ? `<div class="diff-summary tabular-nums">${esc(t('filesMeta', { n: job.diffSummary.filesChanged }))} +${esc(job.diffSummary.insertions || 0)} -${esc(job.diffSummary.deletions || 0)}</div>`
+                : ''
+            }
+            <ul class="diff-files">
+              ${files
+                .map(
+                  (f) => `
+                <li class="diff-file mono">
+                  <span>${esc(f.status || 'M')}</span>
+                  <span class="truncate" title="${esc(f.path)}">${esc(f.path)}</span>
+                  <span class="tabular-nums">+${esc(f.added || 0)} -${esc(f.deleted || 0)}</span>
+                </li>
+              `
+                )
+                .join('')}
+            </ul>
+            ${
+              detail.diff?.patch
+                ? `<pre class="diff-pre mono">${esc(detail.diff.patch.slice(0, 6000))}</pre>`
+                : ''
+            }
+          </div>
+        `;
+      }
+    } else {
+      const meta = detail.meta || {};
+      const st = detail.state || {};
+      const h = st.harness || meta.harness || job.harness || 'pi';
+      const prov = st.provider || meta.provider || 'magpie';
+      const speedStr =
+        tel.tokPerSec != null
+          ? `${tel.tokPerSec} t/s`
+          : tel.ttftMs != null
+            ? `TTFT ${formatDuration(tel.ttftMs)}`
+            : '—';
+      const totalTurns = tel.turns ?? tel.runTurns ?? 0;
+
+      bodyHtml = `
+        <dl class="info-kv">
+          <dt>${esc(t('metricCtx'))}</dt><dd class="mono tabular-nums">${esc(formatContextK(tel.peakContextTokens))}</dd>
+          <dt>${esc(t('metricCache'))}</dt><dd class="mono tabular-nums">${esc(formatPct(tel.cacheHitRate))}</dd>
+          <dt>${esc(t('metricSpeed'))}</dt><dd class="mono tabular-nums">${esc(speedStr)}</dd>
+          <dt>${esc(t('metricTotalTurns'))}</dt><dd class="mono tabular-nums">${esc(totalTurns)}</dd>
+          <dt>${esc(t('metricJobId'))}</dt><dd class="mono">${esc(detail.jobId)}</dd>
+          <dt>${esc(t('metricHarness'))}</dt><dd>${esc(providerLabel({ harness: h, provider: prov }))}</dd>
+          <dt>cwd</dt><dd class="mono truncate" title="${esc(meta.cwd || st.cwd || '')}">${esc(meta.cwd || st.cwd || '—')}</dd>
+          <dt>preset</dt><dd class="mono">${esc(meta.preset || st.preset || job.preset || 'worker')}</dd>
+          <dt>session</dt><dd class="mono tabular-nums">${detail.sessionExists ? `${Math.round(detail.sessionBytes / 1024)} KB` : 'expired'}</dd>
+          ${meta.allowWrite?.length ? `<dt>whitelist</dt><dd class="mono">${esc(meta.allowWrite.join(', '))}</dd>` : ''}
+          ${meta.verifyCmd ? `<dt>verify</dt><dd class="mono">${esc(meta.verifyCmd)}</dd>` : ''}
+          ${st.lastError ? `<dt>error</dt><dd class="meta-err">${esc(st.lastError)}</dd>` : ''}
+        </dl>
+      `;
+    }
+
+    return `
+      <div class="wcard-drawer">
+        <div class="wdrawer-bar">
+          <div class="wdrawer-tabs" role="tablist">
+            <button type="button" class="wdrawer-tab ${ui.detailTab === 'events' ? 'is-active' : ''}" aria-selected="${ui.detailTab === 'events' ? 'true' : 'false'}" data-action="detail-tab" data-dtab="events">${esc(t('detailEvents'))}</button>
+            <button type="button" class="wdrawer-tab ${ui.detailTab === 'diff' ? 'is-active' : ''}" aria-selected="${ui.detailTab === 'diff' ? 'true' : 'false'}" data-action="detail-tab" data-dtab="diff">${esc(t('detailDiff'))}</button>
+            <button type="button" class="wdrawer-tab ${ui.detailTab === 'info' ? 'is-active' : ''}" aria-selected="${ui.detailTab === 'info' ? 'true' : 'false'}" data-action="detail-tab" data-dtab="info">${esc(t('detailInfo'))}</button>
+          </div>
+          ${actionBtnHtml ? `<div class="wdrawer-actions">${actionBtnHtml}</div>` : ''}
+        </div>
+        <div class="wdrawer-body">${bodyHtml}</div>
+      </div>
+    `;
+  }
+
+  function renderWorkersTab() {
+    const s = ui.workerSummary || {};
+    const bar = `
+      <div class="wbar">
+        <div class="wbar-counts tabular-nums">
+          <span class="wbar-count"><span class="dot dot-pulse" aria-hidden="true"></span>${esc(s.running || 0)} ${esc(t('runningLabel'))}</span>
+          <span class="wbar-count"><span class="dot dot-ok" aria-hidden="true"></span>${esc(s.idle || 0)} ${esc(t('idleLabel'))}</span>
+          ${s.failed ? `<span class="wbar-count"><span class="dot dot-err" aria-hidden="true"></span>${esc(s.failed)} ${esc(t('failedLabel'))}</span>` : ''}
+        </div>
+        <label class="wbar-check">
+          <input type="checkbox" data-action="toggle-show-closed" ${ui.showClosed ? 'checked' : ''} />
+          <span>${esc(t('showClosed'))}</span>
+        </label>
+      </div>
+    `;
+
+    if (ui.workers.length === 0) {
+      return `
+        <div id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" class="sec">
+          ${bar}
+          <div class="empty-card">${formatInlineCode(t('emptyWorkers'))}</div>
+        </div>
+      `;
+    }
+
+    const cards = ui.workers
+      .map((job) => {
+        const tel = job.telemetry || {};
+        const isSelected = ui.selectedJobId === job.jobId;
+        const statusLabel = t(`status_${job.effectiveStatus}`);
+        const modelLabel = job.model ? displayModelById(job.model) : '—';
+        const runTurns = tel.runTurns ?? tel.turns ?? 0;
+        const turnsText = tel.maxTurns
+          ? t('turnsMeta', { run: runTurns, max: tel.maxTurns })
+          : `${runTurns} ${t('metricTurns')}`;
+
+        const metaHtmlParts = [
+          esc(modelLabel),
+          esc(job.preset || 'worker'),
+          `<span class="tabular-nums">${esc(turnsText)}</span>`,
+        ];
+        const metaPlainParts = [modelLabel, job.preset || 'worker', turnsText];
+
+        if (job.diffSummary?.filesChanged) {
+          const diffStr = `${t('filesMeta', { n: job.diffSummary.filesChanged })} +${job.diffSummary.insertions || 0} -${job.diffSummary.deletions || 0}`;
+          metaHtmlParts.push(`<span class="tabular-nums">${esc(diffStr)}</span>`);
+          metaPlainParts.push(diffStr);
+        }
+
+        const costStr = formatUsd(tel.costUsd);
+        metaHtmlParts.push(`<span class="tabular-nums">${esc(costStr)}</span>`);
+        metaPlainParts.push(costStr);
+
+        if (job.verification) {
+          const vLabel = job.verification.ok ? `✓ ${t('verifyPass')}` : `✗ ${t('verifyFail')}`;
+          metaHtmlParts.push(
+            `<span class="${job.verification.ok ? 'meta-ok' : 'meta-err'}">${esc(vLabel)}</span>`
+          );
+          metaPlainParts.push(vLabel);
+        }
+
+        return `
+          <article class="wcard" data-selected="${isSelected ? 'true' : 'false'}">
+            <button
+              type="button"
+              class="row-hit"
+              data-action="select-worker"
+              data-id="${esc(job.jobId)}"
+              data-focus-key="wk:${esc(job.jobId)}"
+              aria-expanded="${isSelected ? 'true' : 'false'}"
+              aria-label="${esc(job.title || job.jobId)}"
+            ></button>
+            <span class="wcard-dot dot ${statusDotClass(job.effectiveStatus)}" aria-hidden="true"></span>
+            <span class="wcard-title" title="${esc(job.title)}">${esc(job.title)}</span>
+            <span class="wcard-status ${workerStatusToneClass(job.effectiveStatus)}">
+              <span>${esc(statusLabel)}</span>
+              ${CHEVRON_SVG}
+            </span>
+            <div class="wcard-meta" title="${esc(metaPlainParts.join(' · '))}">${metaHtmlParts.join(' · ')}</div>
+            ${
+              job.alert
+                ? `<div class="wcard-alert ${job.alert.level === 'err' || job.alert.level === 'error' ? 'is-err' : ''}">${esc(job.alert.message || job.alert.code)}</div>`
+                : ''
+            }
+            ${renderWorkerDetailDrawer(job)}
+          </article>
+        `;
+      })
+      .join('');
+
+    return `
+      <div id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" class="sec">
+        ${bar}
+        <div class="wcards">${cards}</div>
+      </div>
     `;
   }
 
   // ---------- Tab 3: Usage ----------
   function renderUsageTab() {
     const u = ui.usage;
-    const switcher = `
-      <div class="worker-toolbar">
-        <span class="section-label">${esc(t('usageByModel'))}</span>
-        <div class="effort-group">
-          <button type="button" class="effort-btn ${ui.usageDays === 7 ? 'active' : ''}" data-action="usage-days" data-days="7">${esc(t('days7'))}</button>
-          <button type="button" class="effort-btn ${ui.usageDays === 30 ? 'active' : ''}" data-action="usage-days" data-days="30">${esc(t('days30'))}</button>
+    const head = `
+      <div class="usage-head">
+        <span class="sec-h">${esc(t('usageTitle'))}</span>
+        <div class="seg-group" role="group">
+          <button
+            type="button"
+            class="seg-btn ${ui.usageDays === 7 ? 'is-active' : ''}"
+            aria-pressed="${ui.usageDays === 7 ? 'true' : 'false'}"
+            data-action="usage-days"
+            data-days="7"
+          >${esc(t('days7'))}</button>
+          <button
+            type="button"
+            class="seg-btn ${ui.usageDays === 30 ? 'is-active' : ''}"
+            aria-pressed="${ui.usageDays === 30 ? 'true' : 'false'}"
+            data-action="usage-days"
+            data-days="30"
+          >${esc(t('days30'))}</button>
         </div>
       </div>
     `;
 
     if (!u) {
-      return `${switcher}<div class="empty-card">${esc(t('loading'))}</div>`;
+      return `
+        <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
+          ${head}
+          <div class="empty-card">${esc(t('loading'))}</div>
+        </div>
+      `;
     }
 
     const totals = u.totals || {};
     const kpis = `
-      <div class="kpi-grid tabular-nums">
-        <div class="kpi-card"><div class="kpi-label">${esc(t('usageRuns'))}</div><div class="kpi-val">${esc(totals.runs || 0)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">${esc(t('usageCost'))}</div><div class="kpi-val">${esc(formatUsd(totals.costUsd))}</div></div>
-        <div class="kpi-card"><div class="kpi-label">${esc(t('usageCache'))}</div><div class="kpi-val">${esc(formatPct(totals.cacheHitRate))}</div></div>
-        <div class="kpi-card"><div class="kpi-label">${esc(t('usageOutput'))}</div><div class="kpi-val">${esc(formatContextK(totals.outputTokens))}</div></div>
+      <div class="kpis tabular-nums">
+        <div class="kpi"><div class="kpi-label">${esc(t('usageRuns'))}</div><div class="kpi-val">${esc(totals.runs || 0)}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t('usageCost'))}</div><div class="kpi-val">${esc(formatUsd(totals.costUsd))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t('usageCache'))}</div><div class="kpi-val">${esc(formatPct(totals.cacheHitRate))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t('usageOutput'))}</div><div class="kpi-val">${esc(formatContextK(totals.outputTokens))}</div></div>
       </div>
     `;
 
     const rows = Array.isArray(u.byModel) ? u.byModel : [];
     if (rows.length === 0) {
-      return `${switcher}${kpis}<div class="empty-card">${esc(t('usageEmpty'))}</div>`;
+      return `
+        <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
+          ${head}
+          ${kpis}
+          <div class="empty-card">${esc(t('usageEmpty'))}</div>
+        </div>
+      `;
     }
 
+    const tableRows = rows
+      .map((r) => {
+        const label = displayModelById(r.model);
+        return `
+          <tr>
+            <td title="${esc(r.model)}">${esc(label)}</td>
+            <td>${esc(r.runs)}</td>
+            <td>${esc(formatPct(r.cacheHitRate))}</td>
+            <td>${esc(formatContextK(r.outputTokens))}</td>
+            <td>${esc(formatUsd(r.costUsd))}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const listRows = rows
+      .map((r) => {
+        const label = displayModelById(r.model);
+        const meta = `${r.runs} ${t('runsUnit')} · ${t('colCache')} ${formatPct(r.cacheHitRate)} · ${t('colOut')} ${formatContextK(r.outputTokens)}`;
+        return `
+          <div class="ulist-row">
+            <div class="ulist-top">
+              <span class="ulist-name" title="${esc(r.model)}">${esc(label)}</span>
+              <span class="ulist-cost tabular-nums">${esc(formatUsd(r.costUsd))}</span>
+            </div>
+            <div class="ulist-meta tabular-nums">${esc(meta)}</div>
+          </div>
+        `;
+      })
+      .join('');
+
     return `
-      ${switcher}
-      ${kpis}
-      <div class="usage-table-card">
-        <table class="usage-table tabular-nums">
-          <thead>
-            <tr>
-              <th>Model</th>
-              <th>Runs</th>
-              <th>Cache</th>
-              <th>Out</th>
-              <th>Cost</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${rows
-              .map(
-                (r) => `
+      <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
+        ${head}
+        ${kpis}
+        <div class="usage-subhead">${esc(t('usageByModel'))}</div>
+        <div class="utable-wrap">
+          <table class="utable tabular-nums">
+            <colgroup>
+              <col class="c-name" />
+              <col class="c-num" />
+              <col class="c-num" />
+              <col class="c-num" />
+              <col class="c-cost" />
+            </colgroup>
+            <thead>
               <tr>
-                <td class="mono truncate" title="${esc(r.model)}">${esc(r.model)}</td>
-                <td>${esc(r.runs)}</td>
-                <td>${esc(formatPct(r.cacheHitRate))}</td>
-                <td>${esc(formatContextK(r.outputTokens))}</td>
-                <td>${esc(formatUsd(r.costUsd))}</td>
+                <th>${esc(t('colModel'))}</th>
+                <th>${esc(t('colRuns'))}</th>
+                <th>${esc(t('colCache'))}</th>
+                <th>${esc(t('colOut'))}</th>
+                <th>${esc(t('colCost'))}</th>
               </tr>
-            `
-              )
-              .join('')}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>${tableRows}</tbody>
+          </table>
+          <div class="ulist">${listRows}</div>
+        </div>
       </div>
     `;
   }
 
-  function render() {
+  // ---------- Main Render ----------
+  function renderInternal() {
     const root = document.getElementById('app');
     if (!root) return;
     const models = getModels();
@@ -1380,16 +2064,30 @@
     root.innerHTML = `
       ${renderHeader(models)}
       ${renderTabs()}
-      ${renderStatusBanner()}
       ${tabContent}
     `;
 
-    const detailsEl = document.getElementById('other-models-details');
-    if (detailsEl) {
-      detailsEl.addEventListener('toggle', () => {
-        ui.otherModelsOpen = detailsEl.open;
+    const menuEl = document.getElementById('hdr-menu');
+    if (menuEl) {
+      menuEl.addEventListener('toggle', () => {
+        ui.menuOpen = menuEl.open;
       });
     }
+
+    const addEl = document.getElementById('add-models-details');
+    if (addEl) {
+      addEl.addEventListener('toggle', () => {
+        ui.addModelsOpen = addEl.open;
+      });
+    }
+
+    const presetsEl = document.getElementById('presets-details');
+    if (presetsEl) {
+      presetsEl.addEventListener('toggle', () => {
+        ui.presetsOpen = presetsEl.open;
+      });
+    }
+
     root.querySelectorAll('details[data-provider-group]').forEach((groupEl) => {
       groupEl.addEventListener('toggle', () => {
         const key = groupEl.getAttribute('data-provider-group');
@@ -1400,52 +2098,155 @@
     });
   }
 
-  function renderPreservingSearchFocus() {
+  function renderPreservingFocus() {
+    const root = document.getElementById('app');
     const active = document.activeElement;
-    const isSearch = active && active.id === 'model-search-input';
-    const selStart = isSearch ? active.selectionStart : null;
-    const selEnd = isSearch ? active.selectionEnd : null;
-    render();
-    if (isSearch) {
-      const nextInput = document.getElementById('model-search-input');
-      if (nextInput) {
-        nextInput.focus();
-        if (selStart !== null && selEnd !== null) {
-          nextInput.setSelectionRange(selStart, selEnd);
+    const insideApp = Boolean(root && active && root.contains(active));
+    const focusKey = insideApp ? active.dataset?.focusKey || null : null;
+    let selStart = null;
+    let selEnd = null;
+    if (insideApp && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+      try {
+        selStart = active.selectionStart;
+        selEnd = active.selectionEnd;
+      } catch {
+        // Ignore input types without selection
+      }
+    }
+
+    renderInternal();
+
+    if (focusKey && root) {
+      const target = Array.from(root.querySelectorAll('[data-focus-key]')).find(
+        (el) => el.dataset.focusKey === focusKey
+      );
+      if (target) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+        if (
+          selStart !== null &&
+          selEnd !== null &&
+          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+        ) {
+          try {
+            target.setSelectionRange(selStart, selEnd);
+          } catch {
+            // Ignore
+          }
         }
       }
     }
   }
 
+  function switchTab(nextTab, { focusTab = false } = {}) {
+    if (!nextTab || nextTab === ui.activeTab) return;
+    clearConfirm();
+    ui.activeTab = nextTab;
+    ui.hasSavedTab = true;
+    saveTab(nextTab);
+    renderPreservingFocus();
+
+    if (focusTab) {
+      const btn = document.getElementById(`tab-${nextTab}`);
+      btn?.focus();
+    }
+
+    if (nextTab === 'workers') loadWorkers({ silent: true, checkEtag: true });
+    else scheduleNextPoll();
+    if (nextTab === 'usage') loadUsage({ silent: true });
+  }
+
+  async function copyModelId(modelId) {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(modelId);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      const idEl = Array.from(document.querySelectorAll('[data-model-id-text]')).find(
+        (el) => el.getAttribute('data-model-id-text') === modelId
+      );
+      if (idEl && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(idEl);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        try {
+          copied = Boolean(document.execCommand && document.execCommand('copy'));
+        } catch {
+          copied = false;
+        }
+      }
+    }
+
+    showToast(t('copied'), 'ok');
+  }
+
   // ---------- Event Delegation ----------
   document.addEventListener('click', (e) => {
+    const menuEl = document.getElementById('hdr-menu');
+    const healthBtn = e.target.closest('.hdr-health');
+    if (menuEl && menuEl.open && !menuEl.contains(e.target) && !healthBtn) {
+      menuEl.open = false;
+      ui.menuOpen = false;
+    }
+
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const action = btn.getAttribute('data-action');
     const id = btn.getAttribute('data-id');
 
+    if (action === 'open-health-menu') {
+      e.stopPropagation();
+      const menu = document.getElementById('hdr-menu');
+      if (menu) {
+        const nextOpen = !menu.open;
+        menu.open = nextOpen;
+        ui.menuOpen = nextOpen;
+      }
+      return;
+    }
+
+    if (action === 'menu-lang') {
+      const nextLang = btn.getAttribute('data-lang');
+      if (nextLang && nextLang !== i18n().getLang()) {
+        i18n().setLang(nextLang);
+        document.documentElement.lang = nextLang === 'en' ? 'en' : 'zh-CN';
+        renderPreservingFocus();
+        renderToast();
+      }
+      return;
+    }
+
     if (action === 'switch-tab') {
-      const nextTab = btn.getAttribute('data-tab');
-      if (!nextTab || nextTab === ui.activeTab) return;
-      ui.activeTab = nextTab;
-      render();
-      if (nextTab === 'workers') loadWorkers({ silent: true, checkEtag: true });
-      else scheduleNextPoll();
-      if (nextTab === 'usage') loadUsage({ silent: true });
+      switchTab(btn.getAttribute('data-tab'));
       return;
     }
 
-    if (action === 'toggle-lang') {
-      const nextLang = i18n().getLang() === 'zh' ? 'en' : 'zh';
-      i18n().setLang(nextLang);
-      document.documentElement.lang = nextLang === 'en' ? 'en' : 'zh-CN';
-      render();
+    if (action === 'toast-dismiss') {
+      clearToast();
       return;
     }
 
-    if (action === 'dismiss-status') {
-      ui.statusText = '';
-      render();
+    if (action === 'toast-undo') {
+      const undo = ui.toast?.undo;
+      clearToast();
+      if (undo?.modelId) {
+        mutateProfile(
+          { action: 'setEnabled', modelId: undo.modelId, enabled: true },
+          t('statusSavedEnabled', { name: undo.name || displayModelById(undo.modelId) }),
+          { tone: 'ok' }
+        );
+      }
       return;
     }
 
@@ -1467,123 +2268,53 @@
       return;
     }
 
-    if (action === 'select-worker' && id) {
-      if (e.target.closest('button')) return;
-      if (ui.selectedJobId === id) {
-        ui.selectedJobId = null;
-        ui.selectedJobDetail = null;
-        render();
-      } else {
-        ui.selectedJobId = id;
-        ui.selectedJobDetail = null;
-        render();
-        loadWorkerDetail(id);
-      }
-      return;
-    }
-
-    if (action === 'detail-tab') {
-      const dtab = btn.getAttribute('data-dtab');
-      if (dtab) {
-        ui.detailTab = dtab;
-        render();
-      }
-      return;
-    }
-
-    if (action === 'stop-worker' && id) {
+    if (action === 'toggle-expand' && id) {
       e.stopPropagation();
-      runWorkerAction('/api/workers/stop', id, () => t('statusWorkerStopped', { id }));
+      ui.expandedModelId = ui.expandedModelId === id ? null : id;
+      renderPreservingFocus();
       return;
     }
 
-    if (action === 'close-worker' && id) {
+    if (action === 'copy-id' && id) {
       e.stopPropagation();
-      runWorkerAction('/api/workers/close', id, (res) =>
-        t('statusWorkerClosed', { id, kb: Math.round((res.reclaimedBytes || 0) / 1024) })
+      copyModelId(id);
+      return;
+    }
+
+    if (action === 'disable-model' && id) {
+      e.stopPropagation();
+      const name = displayModelById(id);
+      if (ui.expandedModelId === id) {
+        ui.expandedModelId = null;
+      }
+      mutateProfile(
+        { action: 'setEnabled', modelId: id, enabled: false },
+        t('statusSavedDisabled', { name }),
+        { tone: 'neutral', undo: { modelId: id, name } }
       );
       return;
     }
 
-    if (action === 'usage-days') {
-      const days = Number(btn.getAttribute('data-days')) || 7;
-      ui.usageDays = days;
-      loadUsage();
+    if (action === 'enable-model' && id) {
+      e.stopPropagation();
+      const name = displayModelById(id);
+      mutateProfile(
+        { action: 'setEnabled', modelId: id, enabled: true },
+        t('statusSavedEnabled', { name }),
+        { tone: 'ok' }
+      );
       return;
     }
 
-    if (action === 'set-default' && id) {
-      mutateProfile({ action: 'setDefault', modelId: id }, t('statusSavedDefault', { id }));
-      return;
-    }
-
-    if (action === 'set-worker' && id) {
-      mutateProfile({ action: 'setDefaultWorker', modelId: id }, t('statusSavedWorker', { id }));
-      return;
-    }
-
-    if (action === 'set-thinking' && id) {
+    if (action === 'set-thinking-btn' && id) {
+      e.stopPropagation();
       const level = btn.getAttribute('data-level');
       const m = findModel(id);
       if (!level || !m) return;
       mutateProfile(
         { action: 'setThinking', modelId: id, thinking: level },
-        t('statusSavedThinking', { name: m.name || id, level })
+        t('statusSavedThinking', { name: displayName(m), level })
       );
-      return;
-    }
-
-    if (action === 'toggle-enabled' && id) {
-      const m = findModel(id);
-      if (!m) return;
-      const nextEnabled = !m.enabled;
-      if (!nextEnabled && ui.editingRolesModelId === id) {
-        ui.editingRolesModelId = null;
-      }
-      mutateProfile(
-        { action: 'setEnabled', modelId: id, enabled: nextEnabled },
-        nextEnabled ? t('statusSavedEnabled', { id }) : t('statusSavedDisabled', { id })
-      );
-      return;
-    }
-
-    if (action === 'set-model-filter') {
-      const nextFilter = btn.getAttribute('data-filter');
-      if (nextFilter && nextFilter !== ui.modelFilter) {
-        ui.modelFilter = nextFilter;
-        ui.otherModelsOpen = true;
-        render();
-      }
-      return;
-    }
-
-    if (action === 'toggle-show-mirrors') {
-      ui.showAllMirrors = !ui.showAllMirrors;
-      ui.otherModelsOpen = true;
-      render();
-      return;
-    }
-
-    if (action === 'toggle-provider-hidden') {
-      e.preventDefault();
-      e.stopPropagation();
-      const providerKey = btn.getAttribute('data-provider-key');
-      const hidden = btn.getAttribute('data-hidden') === '1';
-      if (!providerKey) return;
-      const label = formatProviderKeyLabel(providerKey);
-      ui.otherModelsOpen = true;
-      mutateProfile(
-        { action: 'setProviderHidden', providerKey, hidden },
-        hidden
-          ? t('statusProviderMuted', { provider: label })
-          : t('statusProviderUnmuted', { provider: label })
-      );
-      return;
-    }
-
-    if (action === 'toggle-role-editor' && id) {
-      ui.editingRolesModelId = ui.editingRolesModelId === id ? null : id;
-      render();
       return;
     }
 
@@ -1595,7 +2326,7 @@
       const nextRoles = cur.includes(role) ? cur.filter((r) => r !== role) : [...cur, role];
       mutateProfile(
         { action: 'setRoles', modelId: id, roles: nextRoles },
-        t('statusSavedRoles', { name: m.name || id })
+        t('statusSavedRoles', { name: displayName(m) })
       );
       return;
     }
@@ -1608,24 +2339,195 @@
       const nextRoles = cur.filter((r) => r !== role);
       mutateProfile(
         { action: 'setRoles', modelId: id, roles: nextRoles },
-        t('statusSavedRoles', { name: m.name || id })
+        t('statusSavedRoles', { name: displayName(m) })
       );
+      return;
+    }
+
+    if (action === 'set-model-filter') {
+      const nextFilter = btn.getAttribute('data-filter');
+      if (nextFilter && nextFilter !== ui.modelFilter) {
+        ui.modelFilter = nextFilter;
+        ui.addModelsOpen = true;
+        renderPreservingFocus();
+      }
+      return;
+    }
+
+    if (action === 'show-folded-all') {
+      ui.showAllMirrors = true;
+      ui.addModelsOpen = true;
+      renderPreservingFocus();
+      return;
+    }
+
+    if (action === 'toggle-provider-hidden') {
+      e.preventDefault();
+      e.stopPropagation();
+      const providerKey = btn.getAttribute('data-provider-key');
+      const hidden = btn.getAttribute('data-hidden') === '1';
+      if (!providerKey) return;
+      const label = providerKeyLabel(providerKey);
+      ui.addModelsOpen = true;
+      mutateProfile(
+        { action: 'setProviderHidden', providerKey, hidden },
+        hidden
+          ? t('statusProviderMuted', { provider: label })
+          : t('statusProviderUnmuted', { provider: label })
+      );
+      return;
+    }
+
+    if (action === 'select-worker' && id) {
+      clearConfirm();
+      if (ui.selectedJobId === id) {
+        ui.selectedJobId = null;
+        ui.selectedJobDetail = null;
+        renderPreservingFocus();
+      } else {
+        ui.selectedJobId = id;
+        ui.selectedJobDetail = null;
+        renderPreservingFocus();
+        loadWorkerDetail(id);
+      }
+      return;
+    }
+
+    if (action === 'detail-tab') {
+      const dtab = btn.getAttribute('data-dtab');
+      if (dtab && dtab !== ui.detailTab) {
+        ui.detailTab = dtab;
+        renderPreservingFocus();
+      }
+      return;
+    }
+
+    if (action === 'stop-worker' && id) {
+      e.stopPropagation();
+      const cKey = `stop:${id}`;
+      if (ui.confirmKey !== cKey) {
+        armConfirm(cKey);
+        return;
+      }
+      runWorkerAction('/api/workers/stop', id, () => t('statusWorkerStopped', { id }));
+      return;
+    }
+
+    if (action === 'close-worker' && id) {
+      e.stopPropagation();
+      const cKey = `close:${id}`;
+      if (ui.confirmKey !== cKey) {
+        armConfirm(cKey);
+        return;
+      }
+      runWorkerAction('/api/workers/close', id, (res) =>
+        t('statusWorkerClosed', { id, kb: Math.round((res.reclaimedBytes || 0) / 1024) })
+      );
+      return;
+    }
+
+    if (action === 'usage-days') {
+      const days = Number(btn.getAttribute('data-days')) || 7;
+      if (days !== ui.usageDays) {
+        ui.usageDays = days;
+        renderPreservingFocus();
+        loadUsage();
+      }
     }
   });
 
   document.addEventListener('change', (e) => {
-    const el = e.target.closest('[data-action="toggle-show-closed"]');
+    const el = e.target.closest('[data-action]');
     if (!el) return;
-    ui.showClosed = Boolean(el.checked);
-    loadWorkers();
+    const action = el.getAttribute('data-action');
+
+    if (action === 'assign-reviewer') {
+      const modelId = el.value;
+      if (!modelId) return;
+      mutateProfile(
+        { action: 'setDefault', modelId },
+        t('statusSavedDefault', { name: displayModelById(modelId) })
+      );
+      return;
+    }
+
+    if (action === 'assign-worker') {
+      const modelId = el.value;
+      if (!modelId) return;
+      mutateProfile(
+        { action: 'setDefaultWorker', modelId },
+        t('statusSavedWorker', { name: displayModelById(modelId) })
+      );
+      return;
+    }
+
+    if (action === 'set-thinking') {
+      const modelId = el.getAttribute('data-id');
+      const level = el.value;
+      const m = findModel(modelId);
+      if (!modelId || !level || !m) return;
+      mutateProfile(
+        { action: 'setThinking', modelId, thinking: level },
+        t('statusSavedThinking', { name: displayName(m), level })
+      );
+      return;
+    }
+
+    if (action === 'toggle-show-closed') {
+      ui.showClosed = Boolean(el.checked);
+      loadWorkers();
+      return;
+    }
+
+    if (action === 'toggle-show-mirrors') {
+      ui.showAllMirrors = Boolean(el.checked);
+      ui.addModelsOpen = true;
+      renderPreservingFocus();
+    }
+  });
+
+  document.addEventListener('focusout', (e) => {
+    if (e.target && e.target.tagName === 'SELECT') {
+      flushDeferredRenderIfSafe();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const menuEl = document.getElementById('hdr-menu');
+      if (menuEl && menuEl.open) {
+        e.preventDefault();
+        menuEl.open = false;
+        ui.menuOpen = false;
+        menuEl.querySelector('summary')?.focus();
+        return;
+      }
+      if (ui.expandedModelId) {
+        e.preventDefault();
+        ui.expandedModelId = null;
+        renderPreservingFocus();
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const tabBtn = e.target.closest?.('.tab[role="tab"]');
+      if (!tabBtn) return;
+      e.preventDefault();
+      const idx = TAB_ORDER.indexOf(ui.activeTab);
+      if (idx < 0) return;
+      const delta = e.key === 'ArrowRight' ? 1 : -1;
+      const nextTab = TAB_ORDER[(idx + delta + TAB_ORDER.length) % TAB_ORDER.length];
+      switchTab(nextTab, { focusTab: true });
+    }
   });
 
   document.addEventListener('input', (e) => {
     const el = e.target.closest('#model-search-input');
     if (!el) return;
     ui.modelSearch = el.value || '';
-    ui.otherModelsOpen = true;
-    renderPreservingSearchFocus();
+    ui.addModelsOpen = true;
+    renderPreservingFocus();
   });
 
   document.addEventListener('submit', (e) => {
@@ -1642,7 +2544,7 @@
     if (input) input.value = '';
     mutateProfile(
       { action: 'setRoles', modelId: id, roles: nextRoles },
-      t('statusSavedRoles', { name: m.name || id })
+      t('statusSavedRoles', { name: displayName(m) })
     );
   });
 
@@ -1663,7 +2565,10 @@
 
   // ---------- Init ----------
   document.documentElement.lang = i18n().getLang() === 'en' ? 'en' : 'zh-CN';
-  render();
+  renderInternal();
   loadState({ force: false, silent: false });
   loadWorkers({ silent: true });
+  if (ui.activeTab === 'usage') {
+    loadUsage({ silent: true });
+  }
 })();
