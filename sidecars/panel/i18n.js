@@ -1,5 +1,6 @@
 (() => {
-  const STORAGE_KEY = 'agyPi.lang';
+  const STORAGE_KEY = 'agyRelay.lang';
+  const LEGACY_STORAGE_KEY = 'agyPi.lang';
 
   const PRESET_ROLES = [
     '方案审查',
@@ -21,7 +22,7 @@
 
   const DICT = {
     zh: {
-      title: 'Agy Pi',
+      title: 'Agy Relay',
       refresh: '刷新',
       refreshTitle: '立即刷新配置与 Worker 状态',
       langBtn: 'EN',
@@ -32,6 +33,8 @@
       offline: '离线',
       piMissing: '未检测到 pi CLI',
       ocMissing: '未检测到 opencode CLI',
+      zcMissing: '未检测到 ZCode',
+      loginNeeded: '需登录 CLI',
       testConn: '测试',
       testing: '测试中…',
       tabWorkers: 'Workers',
@@ -42,7 +45,7 @@
       setDefault: '设审查',
       setWorker: '设Worker',
       ctxPrefix: '上下文',
-      syncedFromMagpie: '上下文与推理档位自动同步自原生 Pi / OpenCode 目录',
+      syncedFromMagpie: '上下文与推理档位自动同步自 Pi / OpenCode / ZCode 目录',
       free: '免费',
       effortLabel: '推理强度',
       disabledBadge: '已停用',
@@ -51,6 +54,7 @@
       filterAll: '全部',
       filterPi: 'Pi',
       filterOpenCode: 'OpenCode',
+      filterZCode: 'ZCode',
       filterFree: '免费',
       searchModelsPlaceholder: '搜索模型或渠道…',
       noMatchingModels: '没有匹配的模型。',
@@ -63,9 +67,9 @@
       removeTagAria: '移除标签 {tag}',
       toggleModelAria: '切换启用 {name}',
       loading: '正在读取数据…',
-      emptyNoModels: '未在 Pi 或 OpenCode 目录中发现模型，请先登录渠道或配置 Magpie。',
+      emptyNoModels: '未在 Pi、OpenCode 或 ZCode 目录中发现模型，请先登录渠道或配置 Magpie。',
       emptyNoEnabled: '尚未启用任何外部模型，请在下方展开列表一键启用。',
-      emptyWorkers: '暂无 Worker 会话。通过 agy-pi worker run 启动可续聊任务。',
+      emptyWorkers: '暂无 Worker 会话。通过 agy-relay worker run 启动可续聊任务。',
       showClosed: '显示已关闭',
       runningLabel: '运行中',
       idleLabel: '待命',
@@ -116,7 +120,7 @@
       statusError: '操作失败：{error}',
     },
     en: {
-      title: 'Agy Pi',
+      title: 'Agy Relay',
       refresh: 'Refresh',
       refreshTitle: 'Refresh catalog and worker telemetry',
       langBtn: '中',
@@ -127,6 +131,8 @@
       offline: 'Offline',
       piMissing: 'pi CLI not found',
       ocMissing: 'opencode CLI not found',
+      zcMissing: 'ZCode not found',
+      loginNeeded: 'CLI login needed',
       testConn: 'Test',
       testing: 'Testing…',
       tabWorkers: 'Workers',
@@ -137,7 +143,7 @@
       setDefault: 'Set Reviewer',
       setWorker: 'Set Worker',
       ctxPrefix: 'Context',
-      syncedFromMagpie: 'Context window & reasoning levels synced from Pi / OpenCode catalogs',
+      syncedFromMagpie: 'Context window & reasoning levels synced from Pi / OpenCode / ZCode catalogs',
       free: 'Free',
       effortLabel: 'Reasoning',
       disabledBadge: 'Disabled',
@@ -146,6 +152,7 @@
       filterAll: 'All',
       filterPi: 'Pi',
       filterOpenCode: 'OpenCode',
+      filterZCode: 'ZCode',
       filterFree: 'Free',
       searchModelsPlaceholder: 'Filter models or providers…',
       noMatchingModels: 'No matching models.',
@@ -158,9 +165,9 @@
       removeTagAria: 'Remove tag {tag}',
       toggleModelAria: 'Toggle {name}',
       loading: 'Loading…',
-      emptyNoModels: 'No models found in Pi or OpenCode catalogs.',
+      emptyNoModels: 'No models found in Pi, OpenCode, or ZCode catalogs.',
       emptyNoEnabled: 'No external models enabled yet. Expand the list below to enable one.',
-      emptyWorkers: 'No worker sessions yet. Start one with agy-pi worker run.',
+      emptyWorkers: 'No worker sessions yet. Start one with agy-relay worker run.',
       showClosed: 'Show closed',
       runningLabel: 'Running',
       idleLabel: 'Idle',
@@ -214,7 +221,7 @@
 
   let currentLang = 'zh';
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (saved === 'zh' || saved === 'en') currentLang = saved;
   } catch {
     // Ignore storage restrictions
@@ -252,11 +259,13 @@
     return role;
   }
 
-  window.AgyPiI18n = {
+  const api = {
     PRESET_ROLES,
     getLang,
     setLang,
     t,
     formatRole,
   };
+  window.AgyRelayI18n = api;
+  window.AgyPiI18n = api;
 })();

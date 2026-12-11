@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
@@ -103,10 +103,13 @@ describe('core/catalog.mjs', () => {
 
   beforeEach(() => {
     savedEnv = {
+      HOME: process.env.HOME,
       AGY_PI_AGENT_DIR: process.env.AGY_PI_AGENT_DIR,
       AGY_PI_CONFIG_DIR: process.env.AGY_PI_CONFIG_DIR,
+      AGY_RELAY_CONFIG_DIR: process.env.AGY_RELAY_CONFIG_DIR,
       AGY_PI_BIN: process.env.AGY_PI_BIN,
       AGY_OPENCODE_BIN: process.env.AGY_OPENCODE_BIN,
+      AGY_ZCODE_BIN: process.env.AGY_ZCODE_BIN,
     };
 
     rootDir = mkdtempSync(join(tmpdir(), 'agy-pi-catalog-test-'));
@@ -123,9 +126,11 @@ describe('core/catalog.mjs', () => {
     writeFileSync(join(agentDir, 'models.json'), JSON.stringify(makeFixtureModels(), null, 2));
 
     process.env.AGY_PI_AGENT_DIR = agentDir;
+    delete process.env.AGY_RELAY_CONFIG_DIR;
     process.env.AGY_PI_CONFIG_DIR = configDir;
     process.env.AGY_PI_BIN = fakeBin;
     process.env.AGY_OPENCODE_BIN = 'none';
+    process.env.AGY_ZCODE_BIN = 'none';
   });
 
   afterEach(() => {
@@ -141,11 +146,31 @@ describe('core/catalog.mjs', () => {
     assert.equal(resolveConfigDir(), configDir);
     assert.equal(resolveProfilesPath(), join(configDir, 'profiles.json'));
 
+    const fakeHome = join(rootDir, 'fake-home');
+    mkdirSync(fakeHome, { recursive: true });
+    process.env.HOME = fakeHome;
     delete process.env.AGY_PI_AGENT_DIR;
     delete process.env.AGY_PI_CONFIG_DIR;
-    assert.equal(resolvePiAgentDir(), join(homedir(), '.pi', 'agent'));
-    assert.equal(resolveConfigDir(), join(homedir(), '.config', 'agy-pi'));
-    assert.equal(resolveProfilesPath(), join(homedir(), '.config', 'agy-pi', 'profiles.json'));
+    delete process.env.AGY_RELAY_CONFIG_DIR;
+
+    // Fresh home defaults to ~/.config/agy-relay
+    assert.equal(resolvePiAgentDir(), join(fakeHome, '.pi', 'agent'));
+    assert.equal(resolveConfigDir(), join(fakeHome, '.config', 'agy-relay'));
+    assert.equal(resolveProfilesPath(), join(fakeHome, '.config', 'agy-relay', 'profiles.json'));
+
+    // Legacy-only home falls back to ~/.config/agy-pi until migrated
+    mkdirSync(join(fakeHome, '.config', 'agy-pi'), { recursive: true });
+    assert.equal(resolveConfigDir(), join(fakeHome, '.config', 'agy-pi'));
+    assert.equal(resolveProfilesPath(), join(fakeHome, '.config', 'agy-pi', 'profiles.json'));
+
+    // Once ~/.config/agy-relay exists, it takes precedence over legacy
+    mkdirSync(join(fakeHome, '.config', 'agy-relay'), { recursive: true });
+    assert.equal(resolveConfigDir(), join(fakeHome, '.config', 'agy-relay'));
+
+    // Explicit AGY_RELAY_CONFIG_DIR beats AGY_PI_CONFIG_DIR
+    process.env.AGY_PI_CONFIG_DIR = join(rootDir, 'legacy-override');
+    process.env.AGY_RELAY_CONFIG_DIR = join(rootDir, 'relay-override');
+    assert.equal(resolveConfigDir(), join(rootDir, 'relay-override'));
   });
 
   it('parses models.json, derives supportedLevels, merges profiles, and selects testModel', () => {

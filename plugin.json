@@ -1,21 +1,21 @@
 {
-  "name": "agy-pi",
-  "displayName": "Agy Pi",
-  "version": "0.3.1",
-  "description": "Magpie-synced Pi model manager & Worker telemetry side panel, resumable containerized external Worker runtime, clean-room adversarial reviewer, and closed-book benchmark runner for Antigravity.",
+  "name": "agy-relay",
+  "displayName": "Agy Relay",
+  "version": "0.4.0",
+  "description": "Multi-harness (Pi + OpenCode + ZCode) model manager & Worker telemetry side panel, resumable containerized external Worker runtime, clean-room adversarial reviewer, and closed-book benchmark runner for Antigravity.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "liuyejinghong",
     "url": "https://github.com/liuyejinghong"
   },
-  "homepage": "https://github.com/liuyejinghong/agy-pi",
+  "homepage": "https://github.com/liuyejinghong/agy-relay",
   "repository": {
     "type": "git",
-    "url": "https://github.com/liuyejinghong/agy-pi"
+    "url": "https://github.com/liuyejinghong/agy-relay"
   },
   "suggestedPrompts": [
-    "Open Agy Pi to monitor active external Workers, Magpie models, and usage telemetry",
-    "Run an independent adversarial plan review using the default Pi reviewer",
-    "Delegate a bounded coding task to a resumable Agy Pi worker with write whitelist and verification"
+    "Open Agy Relay to monitor active external Workers, Pi / OpenCode / ZCode models, and usage telemetry",
+    "Run an independent adversarial plan review using the default Relay reviewer",
+    "Delegate a bounded coding task to a resumable Agy Relay worker with write whitelist and verification"
   ]
 }

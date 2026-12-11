@@ -2,19 +2,19 @@
   "command": "node",
   "args": ["main.mjs"],
   "restart_policy": "always",
-  "display_name": "Agy Pi",
-  "description": "Manage Magpie-synced external Pi models, default reviewer, reasoning effort, role tags, and gateway connectivity.",
+  "display_name": "Agy Relay",
+  "description": "Manage external Pi, OpenCode, and ZCode models, default reviewer/worker, reasoning effort, role tags, and Worker telemetry.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false
   },
   "ui_config": {
-    "display_name": "Agy Pi",
+    "display_name": "Agy Relay",
     "views": [
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Agy Pi"
+        "title": "Agy Relay"
       }
     ]
   }

@@ -1,5 +1,5 @@
 /**
- * Agy Pi sidecar panel backend.
+ * Agy Relay sidecar panel backend.
  *
  * Serves the zero-dependency 3-Tab panel UI (Workers, Models & Runtimes, Usage)
  * backed by core/catalog.mjs, core/presets.mjs, core/jobs.mjs, and core/runner.mjs.
@@ -214,7 +214,7 @@ app.api(
       if (!jobId) {
         return { ok: false, error: 'Missing jobId.' };
       }
-      return closeJob(jobId, { force: Boolean(data?.force) });
+      return closeJob(jobId, { force: data?.force === true });
     } catch (err) {
       return {
         ok: false,

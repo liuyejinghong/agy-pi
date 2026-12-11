@@ -11,6 +11,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -19,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { resolveConfigDir } from './catalog.mjs';
@@ -41,6 +42,10 @@ export function resolveCwdLocksRoot() {
 
 export function resolveUsageLedgerPath() {
   return join(resolveConfigDir(), 'usage-ledger.jsonl');
+}
+
+export function resolvePendingLedgerDir() {
+  return join(resolveConfigDir(), 'pending-ledger');
 }
 
 export function resolveGcStampPath() {
@@ -75,11 +80,19 @@ export function resolveOpenCodeDbPath(jobDir) {
   return join(jobDir, 'runtime', 'opencode.db');
 }
 
+export function resolveZCodeDbPath(jobDir) {
+  return join(jobDir, 'runtime', 'zcode.sqlite');
+}
+
 function inspectJobSession(jobDir, meta, state) {
   const harness = state?.harness || meta?.harness || 'pi';
-  if (harness === 'opencode') {
-    const dbPath = resolveOpenCodeDbPath(jobDir);
-    const hasSessionId = Boolean(state?.opencodeSessionId || meta?.opencodeSessionId);
+  if (harness === 'opencode' || harness === 'zcode') {
+    const dbPath =
+      harness === 'zcode' ? resolveZCodeDbPath(jobDir) : resolveOpenCodeDbPath(jobDir);
+    const hasSessionId =
+      harness === 'zcode'
+        ? Boolean(state?.zcodeSessionId || meta?.zcodeSessionId)
+        : Boolean(state?.opencodeSessionId || meta?.opencodeSessionId);
     try {
       const st = statSync(dbPath);
       const exists = st.isFile() && st.size > 0 && hasSessionId;
@@ -121,6 +134,90 @@ export function safeRealpath(targetPath) {
     return realpathSync(abs);
   } catch {
     return abs;
+  }
+}
+
+/**
+ * Safely unlinks a file at `relSegments` inside `trustedBaseDir` without
+ * following any intermediate directory symlinks (prevents ancestor-swap deletion
+ * of host files by a sandboxed child). Never follows leaf symlinks either.
+ */
+export function safeUnlinkUnderBase(trustedBaseDir, relPath) {
+  const baseReal = safeRealpath(trustedBaseDir);
+  const parts = String(relPath || '')
+    .split(/[/\\]+/)
+    .filter((p) => p && p !== '.');
+  if (parts.length === 0 || parts.some((p) => p === '..')) {
+    return { removed: false, bytes: 0, error: 'invalid_relative_path' };
+  }
+
+  let cur = baseReal;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = join(cur, parts[i]);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { removed: false, bytes: 0, error: null };
+      }
+      return { removed: false, bytes: 0, error: err?.code || String(err) };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { removed: false, bytes: 0, error: `unsafe_ancestor:${parts.slice(0, i + 1).join('/')}` };
+    }
+  }
+
+  const leaf = join(cur, parts[parts.length - 1]);
+  let leafStat;
+  try {
+    leafStat = lstatSync(leaf);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { removed: false, bytes: 0, error: null };
+    }
+    return { removed: false, bytes: 0, error: err?.code || String(err) };
+  }
+
+  if (leafStat.isDirectory()) {
+    return { removed: false, bytes: 0, error: 'target_is_directory' };
+  }
+
+  try {
+    unlinkSync(leaf);
+    return {
+      removed: true,
+      bytes: leafStat.isSymbolicLink() ? 0 : leafStat.size,
+      error: null,
+    };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { removed: false, bytes: 0, error: null };
+    }
+    return { removed: false, bytes: 0, error: err?.code || String(err) };
+  }
+}
+
+export function assertSafeDirectoryAncestors(trustedBaseDir, relPath) {
+  const baseReal = safeRealpath(trustedBaseDir);
+  const parts = String(relPath || '')
+    .split(/[/\\]+/)
+    .filter((p) => p && p !== '.');
+  if (parts.some((p) => p === '..')) {
+    throw new Error(`Unsafe relative path under ${trustedBaseDir}: ${relPath}`);
+  }
+  let cur = baseReal;
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing to traverse non-directory or symlink path: ${cur}`);
+      }
+    } catch (err) {
+      if (err?.code === 'ENOENT') break;
+      throw err;
+    }
   }
 }
 
@@ -174,7 +271,7 @@ export function redactObject(value, depth = 0) {
   return value;
 }
 
-export function redactText(input, maxLen = 120) {
+function scrubSecrets(input) {
   if (input === null || input === undefined) return '';
   let text = String(input);
 
@@ -188,7 +285,19 @@ export function redactText(input, maxLen = 120) {
     /(['"]?)([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)[A-Za-z0-9_.-]*)\1\s*([:=])\s*(['"]?)[^\s'",;}{)\]]{3,}\4/gi,
     '$1$2$1$3[REDACTED]'
   );
+  return text;
+}
 
+export function redactMultilineText(input, maxLen = 0) {
+  const text = scrubSecrets(input).trim();
+  if (maxLen > 0 && text.length > maxLen) {
+    return text.slice(-maxLen);
+  }
+  return text;
+}
+
+export function redactText(input, maxLen = 120) {
+  let text = scrubSecrets(input);
   text = text.replace(/\s+/g, ' ').trim();
   if (maxLen > 0 && text.length > maxLen) {
     return text.slice(0, Math.max(1, maxLen - 3)) + '...';
@@ -364,11 +473,20 @@ export function acquireJobLock(jobId, meta = {}) {
   return acquireExclusiveLock(join(jobDir, 'lock'), { jobId, ...meta });
 }
 
-export function acquireCwdLock(cwd, jobId, meta = {}) {
+export function resolveWorktreeRoot(cwd) {
   const realCwd = safeRealpath(cwd);
-  const hash = createHash('sha1').update(realCwd).digest('hex').slice(0, 16);
+  const res = runGitSafe(realCwd, ['rev-parse', '--show-toplevel']);
+  if (res.status === 0 && (res.stdout || '').trim()) {
+    return safeRealpath((res.stdout || '').trim());
+  }
+  return realCwd;
+}
+
+export function acquireCwdLock(cwd, jobId, meta = {}) {
+  const lockRoot = resolveWorktreeRoot(cwd);
+  const hash = createHash('sha1').update(lockRoot).digest('hex').slice(0, 16);
   const lockPath = join(resolveCwdLocksRoot(), `${hash}.lock`);
-  return acquireExclusiveLock(lockPath, { jobId, cwd: realCwd, ...meta });
+  return acquireExclusiveLock(lockPath, { jobId, cwd: lockRoot, ...meta });
 }
 
 function listDescendantPids(rootPid) {
@@ -412,8 +530,14 @@ function listDescendantPids(rootPid) {
   }
 }
 
-export function killProcessTree(rootPid, signal = 'SIGTERM') {
+export function killProcessTree(rootPid, signal = 'SIGTERM', { expectedStartTime = null } = {}) {
   if (!Number.isInteger(rootPid) || rootPid <= 0) return false;
+  if (expectedStartTime) {
+    const actualStart = getProcessStartTime(rootPid);
+    if (!actualStart || actualStart !== expectedStartTime) {
+      return false;
+    }
+  }
   let signaled = false;
 
   const descendants = listDescendantPids(rootPid);
@@ -452,10 +576,25 @@ export function killProcessTree(rootPid, signal = 'SIGTERM') {
   return signaled;
 }
 
+const SAFE_GIT_CONFIG_ARGS = Object.freeze([
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.attributesfile=/dev/null',
+  '-c',
+  'filter.lfs.clean=',
+  '-c',
+  'filter.lfs.smudge=',
+  '-c',
+  'protocol.ext.allow=never',
+]);
+
 function buildGitEnv(extra = {}) {
   return {
     PATH: process.env.PATH || '/usr/bin:/bin:/usr/local/bin',
-    HOME: process.env.HOME || tmpdir(),
+    HOME: tmpdir(),
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_TERMINAL_PROMPT: '0',
@@ -463,12 +602,13 @@ function buildGitEnv(extra = {}) {
   };
 }
 
-function runGitSafe(cwd, args, extraEnv = {}) {
-  return spawnSync('git', args, {
+function runGitSafe(cwd, args, extraEnv = {}, { maxBuffer = 32 * 1024 * 1024, input = undefined } = {}) {
+  return spawnSync('git', [...SAFE_GIT_CONFIG_ARGS, ...args], {
     cwd,
     env: buildGitEnv(extraEnv),
     encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
+    maxBuffer,
+    ...(input !== undefined ? { input } : {}),
   });
 }
 
@@ -483,24 +623,37 @@ export function captureTreeSnapshot(cwd) {
   }
   const tmpIndex = join(
     tmpdir(),
-    `agy-pi-idx-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
+    `agy-relay-idx-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
   );
   try {
-    // Seed temporary index from the real git index (read-only copy) so tracked
-    // files that also match .gitignore are preserved without touching .git/index.
-    const gitDirRes = runGitSafe(cwd, ['rev-parse', '--git-path', 'index']);
-    if (gitDirRes.status === 0) {
-      const realIndexPath = resolve(cwd, (gitDirRes.stdout || '').trim());
-      if (existsSync(realIndexPath)) {
-        cpSync(realIndexPath, tmpIndex);
-      }
-    }
+    // Build a fresh temporary index from scratch (NEVER copying .git/index stat caches,
+    // which breaks Git's racy-git mtime invariant on same-second same-size edits).
+    // Read tracked paths via `ls-files -z` so tracked files matching .gitignore are also hashed.
+    const wtRoot = resolveWorktreeRoot(cwd);
+    const trackedRes = runGitSafe(wtRoot, ['ls-files', '-z']);
+    const trackedExisting =
+      trackedRes.status === 0
+        ? (trackedRes.stdout || '')
+            .split('\0')
+            .filter((rel) => rel && existsSync(join(wtRoot, rel)))
+        : [];
 
-    const addRes = runGitSafe(cwd, ['add', '-A'], { GIT_INDEX_FILE: tmpIndex });
+    const addRes = runGitSafe(wtRoot, ['add', '-A'], { GIT_INDEX_FILE: tmpIndex });
     if (addRes.status !== 0) {
       return { isGit: true, treeHash: null, error: (addRes.stderr || '').trim() };
     }
-    const writeRes = runGitSafe(cwd, ['write-tree'], { GIT_INDEX_FILE: tmpIndex });
+    if (trackedExisting.length > 0) {
+      const addTrackedRes = runGitSafe(
+        wtRoot,
+        ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'],
+        { GIT_INDEX_FILE: tmpIndex },
+        { input: trackedExisting.join('\0') + '\0' }
+      );
+      if (addTrackedRes.status !== 0) {
+        return { isGit: true, treeHash: null, error: (addTrackedRes.stderr || '').trim() };
+      }
+    }
+    const writeRes = runGitSafe(wtRoot, ['write-tree'], { GIT_INDEX_FILE: tmpIndex });
     if (writeRes.status !== 0) {
       return { isGit: true, treeHash: null, error: (writeRes.stderr || '').trim() };
     }
@@ -525,17 +678,49 @@ export function diffTreeSnapshots(cwd, beforeTree, afterTree) {
     };
   }
 
-  const nameStatusRes = runGitSafe(cwd, ['diff', '--name-status', '-z', beforeTree, afterTree]);
+  const nameStatusRes = runGitSafe(cwd, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--name-status',
+    '-z',
+    beforeTree,
+    afterTree,
+  ]);
   if (nameStatusRes.status !== 0) {
     throw new Error(`git diff --name-status failed: ${(nameStatusRes.stderr || '').trim()}`);
   }
-  const numstatRes = runGitSafe(cwd, ['diff', '--numstat', '-z', beforeTree, afterTree]);
+  const numstatRes = runGitSafe(cwd, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--numstat',
+    '-z',
+    beforeTree,
+    afterTree,
+  ]);
   if (numstatRes.status !== 0) {
     throw new Error(`git diff --numstat failed: ${(numstatRes.stderr || '').trim()}`);
   }
-  const patchRes = runGitSafe(cwd, ['diff', beforeTree, afterTree]);
-  if (patchRes.status !== 0) {
+  const patchRes = runGitSafe(
+    cwd,
+    ['diff', '--no-ext-diff', '--no-textconv', beforeTree, afterTree],
+    {},
+    { maxBuffer: MAX_PATCH_BYTES + 2 * 1024 * 1024 }
+  );
+  let patch = '';
+  let truncated = false;
+  if (patchRes.error?.code === 'ENOBUFS') {
+    patch = (patchRes.stdout || '').slice(0, MAX_PATCH_BYTES) + '\n... [diff truncated]\n';
+    truncated = true;
+  } else if (patchRes.status !== 0) {
     throw new Error(`git diff failed: ${(patchRes.stderr || '').trim()}`);
+  } else {
+    patch = patchRes.stdout || '';
+    if (Buffer.byteLength(patch, 'utf8') > MAX_PATCH_BYTES) {
+      patch = patch.slice(0, MAX_PATCH_BYTES) + '\n... [diff truncated]\n';
+      truncated = true;
+    }
   }
 
   // Parse NUL-delimited --name-status -z
@@ -612,13 +797,6 @@ export function diffTreeSnapshots(cwd, beforeTree, afterTree) {
     });
   }
 
-  let patch = patchRes.stdout || '';
-  let truncated = false;
-  if (Buffer.byteLength(patch, 'utf8') > MAX_PATCH_BYTES) {
-    patch = patch.slice(0, MAX_PATCH_BYTES) + '\n... [diff truncated]\n';
-    truncated = true;
-  }
-
   return {
     files,
     patch,
@@ -631,8 +809,13 @@ export function diffTreeSnapshots(cwd, beforeTree, afterTree) {
   };
 }
 
+function normalizePathSeparators(str) {
+  const s = String(str || '');
+  return process.platform === 'win32' ? s.replace(/\\/g, '/') : s;
+}
+
 function globToRegex(pattern) {
-  let normalized = String(pattern || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  let normalized = normalizePathSeparators(String(pattern || '').trim()).replace(/^\.\//, '');
   if (normalized.endsWith('/')) {
     normalized += '**';
   }
@@ -669,17 +852,31 @@ function globToRegex(pattern) {
 }
 
 export function matchGlobPattern(filePath, pattern) {
-  const normFile = String(filePath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const normFile = normalizePathSeparators(filePath).replace(/^\.\//, '');
   return globToRegex(pattern).test(normFile);
 }
 
-export function checkWriteWhitelist(changedFiles = [], allowWritePatterns = []) {
+export function checkWriteWhitelist(changedFiles = [], allowWritePatterns = [], { cwd = null } = {}) {
   if (!Array.isArray(allowWritePatterns) || allowWritePatterns.length === 0) {
     return { ok: true, violations: [] };
   }
+  let cwdPrefix = '';
+  if (cwd) {
+    const wtRoot = resolveWorktreeRoot(cwd);
+    const realCwd = safeRealpath(cwd);
+    const rel = relative(wtRoot, realCwd);
+    if (rel && !rel.startsWith('..')) {
+      cwdPrefix = normalizePathSeparators(rel).replace(/\/$/, '') + '/';
+    }
+  }
   const cleanPatterns = allowWritePatterns
     .filter((p) => typeof p === 'string' && p.trim().length > 0)
-    .map((p) => p.trim());
+    .map((p) => {
+      const trimmed = p.trim();
+      if (!cwdPrefix || trimmed.startsWith('/')) return trimmed;
+      const stripped = trimmed.replace(/^\.\//, '');
+      return `${cwdPrefix}${stripped}`;
+    });
   if (cleanPatterns.length === 0) {
     return { ok: true, violations: [] };
   }
@@ -705,13 +902,16 @@ export function checkWriteWhitelist(changedFiles = [], allowWritePatterns = []) 
   };
 }
 
-export async function runVerificationCommand(command, { cwd, timeoutSec = 180, signal } = {}) {
+export async function runVerificationCommand(
+  command,
+  { cwd, env = null, sandboxProfile = null, timeoutSec = 180, signal } = {}
+) {
   const start = performance.now();
   return new Promise((resolveVerify) => {
     if (signal?.aborted) {
       resolveVerify({
         ok: false,
-        command,
+        command: redactText(command, 200),
         exitCode: -1,
         timedOut: true,
         durationMs: 0,
@@ -720,11 +920,16 @@ export async function runVerificationCommand(command, { cwd, timeoutSec = 180, s
       return;
     }
 
-    const child = spawn('sh', ['-c', command], {
+    const spawnCmd = sandboxProfile ? '/usr/bin/sandbox-exec' : 'sh';
+    const spawnArgs = sandboxProfile ? ['-f', sandboxProfile, '/bin/sh', '-c', command] : ['-c', command];
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd,
+      ...(env ? { env } : {}),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const childPid = child.pid || null;
+    const childStartTime = childPid ? getProcessStartTime(childPid) : null;
 
     const chunks = [];
     let totalLen = 0;
@@ -742,15 +947,26 @@ export async function runVerificationCommand(command, { cwd, timeoutSec = 180, s
     child.stderr.on('data', pushChunk);
 
     let timedOut = false;
+    let settled = false;
+    let drainTimer = null;
+    let sigkillTimer = null;
+    let observedExitCode = null;
+
+    const sweepTree = (sig) => {
+      if (!childPid) return;
+      killProcessTree(childPid, sig, { expectedStartTime: childStartTime });
+    };
+
     const cancelChild = () => {
       timedOut = true;
-      if (child.pid) {
-        killProcessTree(child.pid, 'SIGTERM');
-        setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null && child.pid) {
-            killProcessTree(child.pid, 'SIGKILL');
-          }
-        }, 1500).unref();
+      if (childPid) {
+        sweepTree('SIGTERM');
+        if (!sigkillTimer) {
+          sigkillTimer = setTimeout(() => {
+            sweepTree('SIGKILL');
+          }, 1500);
+          sigkillTimer.unref();
+        }
       }
     };
 
@@ -765,27 +981,46 @@ export async function runVerificationCommand(command, { cwd, timeoutSec = 180, s
     }
 
     const finish = (exitCode, spawnError) => {
+      if (settled) return;
+      settled = true;
       if (timer) clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (sigkillTimer) clearTimeout(sigkillTimer);
       if (signal) signal.removeEventListener('abort', cancelChild);
       const durationMs = Math.max(0, Math.round(performance.now() - start));
       const combined = chunks.join('');
-      const outputTail =
+      const rawTail =
         combined.length > MAX_VERIFY_OUTPUT_CHARS
           ? combined.slice(-MAX_VERIFY_OUTPUT_CHARS)
           : combined;
+      const outputTail = redactMultilineText(rawTail, MAX_VERIFY_OUTPUT_CHARS);
       resolveVerify({
         ok: !spawnError && !timedOut && exitCode === 0,
-        command,
+        command: redactText(command, 200),
         exitCode: spawnError ? -1 : exitCode,
         timedOut,
         durationMs,
-        outputTail: outputTail.trim(),
-        ...(spawnError ? { error: spawnError.message } : {}),
+        outputTail,
+        ...(spawnError ? { error: redactText(spawnError.message, 200) } : {}),
       });
     };
 
+    // Bound pipe close wait after main process exits so lingering descendants holding stdio cannot hang
+    child.once('exit', (code) => {
+      observedExitCode = code ?? -1;
+      if (!drainTimer) {
+        drainTimer = setTimeout(() => {
+          sweepTree('SIGKILL');
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(observedExitCode, null);
+        }, 1500);
+        drainTimer.unref();
+      }
+    });
+
     child.once('error', (err) => finish(-1, err));
-    child.once('close', (code) => finish(code ?? -1, null));
+    child.once('close', (code) => finish(code ?? observedExitCode ?? -1, null));
   });
 }
 
@@ -799,36 +1034,140 @@ export function appendJobEvent(jobDir, eventObj) {
   }
 }
 
-export function appendUsageLedger(entry, { ledgerPath = resolveUsageLedgerPath() } = {}) {
+function appendUsageLedgerUnlocked(entry, ledgerPath) {
+  const key = entry.idempotencyKey;
+  if (key && existsSync(ledgerPath)) {
+    try {
+      const content = readFileSync(ledgerPath, 'utf8');
+      const lines = content.split('\n');
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.idempotencyKey === key) {
+            return false;
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    } catch {
+      // ignore read failure
+    }
+  }
+  const line = JSON.stringify({ ts: entry.ts || new Date().toISOString(), ...entry }) + '\n';
+  appendFileSync(ledgerPath, line, { mode: 0o600 });
+  return true;
+}
+
+function enqueuePendingLedger(entry, pendingDir = resolvePendingLedgerDir()) {
+  try {
+    mkdirSync(pendingDir, { recursive: true, mode: 0o700 });
+    const keyHash = createHash('sha1')
+      .update(String(entry.idempotencyKey || `${Date.now()}-${randomBytes(4).toString('hex')}`))
+      .digest('hex')
+      .slice(0, 16);
+    writeJsonAtomic(join(pendingDir, `${keyHash}.json`), {
+      ts: entry.ts || new Date().toISOString(),
+      ...entry,
+    });
+  } catch {
+    // best-effort fallback
+  }
+}
+
+export function replayPendingUsageLedger({
+  ledgerPath = resolveUsageLedgerPath(),
+  pendingDir = resolvePendingLedgerDir(),
+} = {}) {
+  if (!existsSync(pendingDir)) return 0;
+  let files = [];
+  try {
+    files = readdirSync(pendingDir).filter((f) => f.endsWith('.json'));
+  } catch {
+    return 0;
+  }
+  if (files.length === 0) return 0;
+
+  let lock;
+  try {
+    mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
+    lock = acquireExclusiveLock(`${ledgerPath}.lock`, { action: 'ledger-replay' });
+  } catch {
+    return 0;
+  }
+
+  let replayed = 0;
+  try {
+    for (const file of files) {
+      const fullPath = join(pendingDir, file);
+      const pending = readJsonSafe(fullPath);
+      if (!pending || typeof pending !== 'object') {
+        try {
+          unlinkSync(fullPath);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (appendUsageLedgerUnlocked(pending, ledgerPath)) {
+        replayed += 1;
+      }
+      try {
+        unlinkSync(fullPath);
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    lock.release();
+  }
+  return replayed;
+}
+
+export function appendUsageLedger(
+  entry,
+  { ledgerPath = resolveUsageLedgerPath(), pendingDir = resolvePendingLedgerDir() } = {}
+) {
   if (!entry || typeof entry !== 'object') return false;
   mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
+  const stamped = { ts: entry.ts || new Date().toISOString(), ...entry };
 
-  const ledgerLock = acquireExclusiveLock(`${ledgerPath}.lock`, { action: 'ledger' });
+  let ledgerLock = null;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      ledgerLock = acquireExclusiveLock(`${ledgerPath}.lock`, { action: 'ledger' });
+      break;
+    } catch (err) {
+      if (err?.code !== 'ELOCKED' || attempt === 9) {
+        enqueuePendingLedger(stamped, pendingDir);
+        return false;
+      }
+      sleepSync(25 + attempt * 15);
+    }
+  }
+
   try {
-    const key = entry.idempotencyKey;
-    if (key && existsSync(ledgerPath)) {
+    // Replay any queued entries first under the same lock
+    if (existsSync(pendingDir)) {
       try {
-        const content = readFileSync(ledgerPath, 'utf8');
-        const lines = content.split('\n');
-        for (const line of lines) {
-          if (!line.trim()) continue;
+        for (const file of readdirSync(pendingDir).filter((f) => f.endsWith('.json'))) {
+          const fullPath = join(pendingDir, file);
+          const pending = readJsonSafe(fullPath);
+          if (pending && typeof pending === 'object') {
+            appendUsageLedgerUnlocked(pending, ledgerPath);
+          }
           try {
-            const parsed = JSON.parse(line);
-            if (parsed?.idempotencyKey === key) {
-              return false;
-            }
+            unlinkSync(fullPath);
           } catch {
-            // ignore malformed line
+            // ignore
           }
         }
       } catch {
-        // ignore read failure
+        // ignore replay errors
       }
     }
-
-    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
-    appendFileSync(ledgerPath, line, { mode: 0o600 });
-    return true;
+    return appendUsageLedgerUnlocked(stamped, ledgerPath);
   } finally {
     ledgerLock.release();
   }
@@ -1002,6 +1341,37 @@ export function listJobs({
   return { unchanged: false, jobs, summary, etag, statTag };
 }
 
+function readTailLines(filePath, maxLines, maxBytes = 256 * 1024) {
+  let fd = null;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size === 0) return [];
+    const readBytes = Math.min(st.size, maxBytes);
+    const offset = st.size - readBytes;
+    const buf = Buffer.alloc(readBytes);
+    fd = openSync(filePath, 'r');
+    const bytesRead = readSync(fd, buf, 0, readBytes, offset);
+    let text = buf.subarray(0, bytesRead).toString('utf8');
+    if (offset > 0) {
+      // Drop potentially partial first line when reading mid-file
+      const nl = text.indexOf('\n');
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    const lines = text.trim().split('\n').filter(Boolean);
+    return lines.slice(-Math.max(1, maxLines));
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export function readJobDetail(jobId, { tailEvents = 40 } = {}) {
   const jobDir = resolveJobDir(jobId);
   if (!existsSync(jobDir)) {
@@ -1026,19 +1396,13 @@ export function readJobDetail(jobId, { tailEvents = 40 } = {}) {
   const recentEvents = [];
   const eventsPath = join(jobDir, 'events.jsonl');
   if (existsSync(eventsPath)) {
-    try {
-      const raw = readFileSync(eventsPath, 'utf8');
-      const lines = raw.trim().split('\n').filter(Boolean);
-      const slice = lines.slice(-Math.max(1, tailEvents));
-      for (const line of slice) {
-        try {
-          recentEvents.push(JSON.parse(line));
-        } catch {
-          // ignore malformed line
-        }
+    const slice = readTailLines(eventsPath, tailEvents);
+    for (const line of slice) {
+      try {
+        recentEvents.push(JSON.parse(line));
+      } catch {
+        // ignore malformed line
       }
-    } catch {
-      // ignore
     }
   }
 
@@ -1172,49 +1536,57 @@ export function closeJob(jobId, { force = false } = {}) {
   }
 
   try {
-    const hotFiles = [
-      join(jobDir, 'runtime', 'session.jsonl'),
-      join(jobDir, 'session.jsonl'),
-      join(jobDir, 'runtime', 'opencode.db'),
-      join(jobDir, 'runtime', 'opencode.db-wal'),
-      join(jobDir, 'runtime', 'opencode.db-shm'),
-      join(jobDir, 'runtime', 'opencode.json'),
-      join(jobDir, 'events.jsonl'),
-      join(jobDir, 'runtime', 'agent', 'auth.json'),
-      join(jobDir, 'runtime', 'agent', 'mcp.json'),
-      join(jobDir, 'agent', 'auth.json'),
-      join(jobDir, 'agent', 'mcp.json'),
+    const hotRelPaths = [
+      'runtime/session.jsonl',
+      'session.jsonl',
+      'runtime/opencode.db',
+      'runtime/opencode.db-wal',
+      'runtime/opencode.db-shm',
+      'runtime/opencode.json',
+      'runtime/zcode.sqlite',
+      'runtime/zcode.sqlite-wal',
+      'runtime/zcode.sqlite-shm',
+      'runtime/zcode-home/.zcode/v2/provider_config.json',
+      'events.jsonl',
+      'runtime/agent/auth.json',
+      'runtime/agent/mcp.json',
+      'agent/auth.json',
+      'agent/mcp.json',
+      'auth/auth.json',
+      'auth/mcp.json',
     ];
     let reclaimedBytes = 0;
-    for (const filePath of hotFiles) {
-      try {
-        const lst = lstatSync(filePath);
-        if (!lst.isSymbolicLink()) {
-          reclaimedBytes += lst.size;
-        }
-        unlinkSync(filePath);
-      } catch {
-        // not present
+    const cleanupErrors = [];
+    for (const relPath of hotRelPaths) {
+      const res = safeUnlinkUnderBase(jobDir, relPath);
+      reclaimedBytes += res.bytes;
+      if (res.error) {
+        cleanupErrors.push({ path: relPath, error: res.error });
       }
     }
 
     const latest = readJsonSafe(statePath, state);
     const nowIso = new Date().toISOString();
-    latest.status = 'closed';
+    if (cleanupErrors.length === 0) {
+      latest.status = 'closed';
+      latest.closedAt = nowIso;
+      latest.sessionExpired = true;
+    } else {
+      latest.lastError = `Close cleanup failed: ${cleanupErrors.map((e) => `${e.path}(${e.error})`).join(', ')}`;
+    }
     latest.supervisorPid = null;
     latest.supervisorStartTime = null;
     latest.childPid = null;
     latest.childStartTime = null;
-    latest.closedAt = nowIso;
     latest.updatedAt = nowIso;
-    latest.sessionExpired = true;
     writeJsonAtomic(statePath, latest);
 
     return {
-      ok: true,
+      ok: cleanupErrors.length === 0,
       jobId,
-      status: 'closed',
+      status: latest.status,
       reclaimedBytes,
+      ...(cleanupErrors.length > 0 ? { cleanupErrors } : {}),
     };
   } finally {
     lock.release();
@@ -1382,6 +1754,14 @@ export function maybeRunLazyGc({
 }
 
 export function queryUsageSummary({ days = 7, ledgerPath = resolveUsageLedgerPath() } = {}) {
+  // Replay any pending usage records queued during lock contention
+  if (ledgerPath === resolveUsageLedgerPath()) {
+    try {
+      replayPendingUsageLedger({ ledgerPath });
+    } catch {
+      // ignore replay error on read path
+    }
+  }
   const cutoffMs = days > 0 ? Date.now() - days * 86400 * 1000 : 0;
   const totals = {
     runs: 0,

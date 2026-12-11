@@ -96,10 +96,17 @@ export function discoverHostMcpServers({
     }
   }
 
+  // Explicit empty allowlist ([]) disables all servers; null/undefined uses web-keyword auto-discovery.
+  if (Array.isArray(allowlist) && allowlist.length === 0) {
+    return [];
+  }
   const allowSet =
-    Array.isArray(allowlist) && allowlist.length > 0
+    Array.isArray(allowlist)
       ? new Set(allowlist.map((s) => String(s).trim()).filter(Boolean))
       : null;
+  if (allowSet && allowSet.size === 0) {
+    return [];
+  }
 
   const discovered = new Map();
 
@@ -118,6 +125,7 @@ export function discoverHostMcpServers({
 
     for (const [name, def] of Object.entries(rawMap)) {
       if (!def || typeof def !== 'object') continue;
+      if (def.enabled === false || def.disabled === true) continue;
       if (isBlockedMcpServer(name)) continue;
 
       const url = typeof def.url === 'string' ? def.url.trim() : '';
@@ -302,13 +310,21 @@ export async function startMcpBridge({
       }
 
       const extraPath = match[2] || '';
-      const targetUrl = new URL(upstream.url);
       if (extraPath && extraPath !== '/') {
-        targetUrl.pathname = `${targetUrl.pathname.replace(/\/$/, '')}${extraPath}`;
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'path_not_allowed' }));
+        return;
       }
-      if (reqUrl.search) {
-        targetUrl.search = reqUrl.search;
+
+      const method = (req.method || 'POST').toUpperCase();
+      if (!['POST', 'GET', 'DELETE', 'OPTIONS'].includes(method)) {
+        res.writeHead(405, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'method_not_allowed' }));
+        return;
       }
+
+      // Lock upstream target URL (never allow caller to append paths or override query string)
+      const targetUrl = new URL(upstream.url);
 
       const forwardHeaders = { ...upstream.headers };
       for (const [k, v] of Object.entries(req.headers)) {
@@ -318,8 +334,7 @@ export async function startMcpBridge({
         }
       }
 
-      const method = (req.method || 'POST').toUpperCase();
-      const hasBody = method !== 'GET' && method !== 'HEAD';
+      const hasBody = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
       const bodyBuf = hasBody ? await readRequestBody(req, { signal: controller.signal }) : undefined;
 
       // Never follow redirects automatically so host-expanded custom headers cannot leak cross-origin

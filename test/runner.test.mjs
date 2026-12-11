@@ -337,6 +337,7 @@ describe('core/runner.mjs', () => {
       AGY_PI_CONFIG_DIR: process.env.AGY_PI_CONFIG_DIR,
       AGY_PI_BIN: process.env.AGY_PI_BIN,
       AGY_OPENCODE_BIN: process.env.AGY_OPENCODE_BIN,
+      AGY_ZCODE_BIN: process.env.AGY_ZCODE_BIN,
       SUPER_SECRET_TOKEN: process.env.SUPER_SECRET_TOKEN,
     };
 
@@ -414,6 +415,7 @@ describe('core/runner.mjs', () => {
     process.env.AGY_PI_CONFIG_DIR = configDir;
     process.env.AGY_PI_BIN = fakeBin;
     process.env.AGY_OPENCODE_BIN = 'none';
+    process.env.AGY_ZCODE_BIN = 'none';
     process.env.SUPER_SECRET_TOKEN = 'must-not-leak';
   });
 

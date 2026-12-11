@@ -25,7 +25,24 @@ import {
   loadOpenCodeCatalog,
   OPENCODE_ID_PREFIX,
   parseOpenCodeModelId,
-} from './opencode.mjs';
+} from './harnesses/opencode.mjs';
+import {
+  collectPiCatalogModels,
+  readPiAuthTypes,
+  readPiVersion,
+  resolvePiAgentDir,
+  resolvePiBinary,
+} from './harnesses/pi.mjs';
+import {
+  getZCodeCatalogSignature,
+  isZCodeModelId,
+  loadZCodeCatalog,
+  parseZCodeModelId,
+  ZCODE_ID_PREFIX,
+} from './harnesses/zcode.mjs';
+import { normalizeHarnessName } from './harnesses/index.mjs';
+
+export { readPiAuthTypes, resolvePiAgentDir };
 
 export const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 const EXTENDED_THINKING_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -36,12 +53,16 @@ const DEFAULT_GATEWAY_PORT = 3425;
 
 let snapshotCache = null;
 
-export function resolvePiAgentDir() {
-  return process.env.AGY_PI_AGENT_DIR || join(homedir(), '.pi', 'agent');
-}
-
 export function resolveConfigDir() {
-  return process.env.AGY_PI_CONFIG_DIR || join(homedir(), '.config', 'agy-pi');
+  if (process.env.AGY_RELAY_CONFIG_DIR) return process.env.AGY_RELAY_CONFIG_DIR;
+  if (process.env.AGY_PI_CONFIG_DIR) return process.env.AGY_PI_CONFIG_DIR;
+  const relayDir = join(homedir(), '.config', 'agy-relay');
+  const legacyDir = join(homedir(), '.config', 'agy-pi');
+  // Single physical data root: stay on legacy ~/.config/agy-pi if it already exists
+  // and ~/.config/agy-relay does not, avoiding split-brain locks until explicit `migrate-data`.
+  if (existsSync(relayDir)) return relayDir;
+  if (existsSync(legacyDir)) return legacyDir;
+  return relayDir;
 }
 
 export function resolveProfilesPath() {
@@ -54,52 +75,6 @@ function statSignature(filePath) {
     return `${st.mtimeMs}:${st.size}`;
   } catch {
     return 'missing';
-  }
-}
-
-function isExecutableFile(filePath) {
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile()) return false;
-    accessSync(filePath, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function resolvePiBinary() {
-  if (Object.prototype.hasOwnProperty.call(process.env, 'AGY_PI_BIN')) {
-    const envBin = String(process.env.AGY_PI_BIN || '').trim();
-    if (!envBin || ['none', 'off', '0', 'false'].includes(envBin.toLowerCase())) {
-      return null;
-    }
-    return isExecutableFile(envBin) ? envBin : null;
-  }
-
-  const localBin = join(homedir(), '.local', 'bin', 'pi');
-  if (isExecutableFile(localBin)) {
-    return localBin;
-  }
-
-  const pathEnv = process.env.PATH || '';
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, 'pi');
-    if (isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-function readPiVersion(piAgentDir) {
-  const versionPath = join(piAgentDir, 'install', 'current-version');
-  try {
-    const raw = readFileSync(versionPath, 'utf8').trim();
-    return raw || null;
-  } catch {
-    return null;
   }
 }
 
@@ -184,182 +159,69 @@ function safeReadJson(filePath) {
   }
 }
 
-export function readPiAuthTypes(piAgentDir = resolvePiAgentDir()) {
-  const authPath = join(piAgentDir, 'auth.json');
-  const raw = safeReadJson(authPath);
-  const map = new Map();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return map;
-  }
-  for (const [provider, entry] of Object.entries(raw)) {
-    if (!entry || typeof entry !== 'object') continue;
-    const isOAuth =
-      entry.type === 'oauth' ||
-      typeof entry.refresh === 'string' ||
-      typeof entry.refresh_token === 'string' ||
-      typeof entry.refreshToken === 'string';
-    if (isOAuth) {
-      map.set(provider, 'oauth');
-    } else if (entry.type === 'api_key' || typeof entry.key === 'string' || typeof entry.apiKey === 'string') {
-      map.set(provider, 'api_key');
-    } else {
-      map.set(provider, 'stored');
-    }
-  }
-  return map;
-}
-
-function isPiChatModel(m) {
-  if (!m || typeof m !== 'object') return false;
-  if (typeof m.id !== 'string' || !m.id.trim()) return false;
-  if (m.api === 'typesafe-system-one') return false;
-  if (typeof m.type === 'string' && m.type !== 'chat') return false;
-  return true;
-}
-
-function readBundledPiProviderModels(piAgentDir, version, providerId) {
-  if (!version || !providerId) return [];
-  const dataPath = join(
-    piAgentDir,
-    'install',
-    'releases',
-    version,
-    'node_modules',
-    '@earendil-works',
-    'pi-ai',
-    'dist',
-    'providers',
-    'data',
-    `${providerId}.json`
-  );
-  if (!existsSync(dataPath)) return [];
-  const data = safeReadJson(dataPath);
-  if (!data || typeof data !== 'object') return [];
-  const models = [];
-  for (const [api, bucket] of Object.entries(data)) {
-    if (api === 'typesafe-system-one' || !bucket || typeof bucket !== 'object') continue;
-    for (const [key, def] of Object.entries(bucket)) {
-      if (!def || typeof def !== 'object') continue;
-      if (key.startsWith('classifier:') || key.startsWith('image:')) continue;
-      const rawId = key.startsWith('chat:') ? key.slice('chat:'.length) : def.id || key;
-      if (!rawId) continue;
-      models.push({ ...def, id: rawId, api });
-    }
-  }
-  return models;
-}
-
-function collectPiCatalogModels({ piAgentDir, version, modelsJson, modelsStoreJson, authTypes }) {
-  const rawEntries = [];
-  const seenIds = new Set();
-
-  const pushEntry = ({ provider, modelDef, providerBaseUrl }) => {
-    if (!isPiChatModel(modelDef)) return;
-    const rawModelId = modelDef.id.trim();
-    const id = provider === 'magpie' ? rawModelId : `${provider}/${rawModelId}`;
-    if (seenIds.has(id)) return;
-    seenIds.add(id);
-
-    const channel =
-      provider === 'magpie'
-        ? rawModelId.includes('/')
-          ? rawModelId.split('/')[0]
-          : 'magpie'
-        : provider;
-    const effectiveBaseUrl =
-      (typeof modelDef.baseUrl === 'string' && modelDef.baseUrl.trim()) ||
-      (typeof providerBaseUrl === 'string' && providerBaseUrl.trim()) ||
-      null;
-    const isLocal = provider === 'magpie' ? isLoopbackUrl(effectiveBaseUrl || DEFAULT_BASE_URL) : isLoopbackUrl(effectiveBaseUrl);
-    const authType = authTypes.get(provider) || (provider === 'magpie' ? 'api_key' : 'none');
-
-    rawEntries.push({
-      id,
-      rawModelId,
-      harness: 'pi',
-      provider,
-      channel,
-      name: typeof modelDef.name === 'string' && modelDef.name.trim() ? modelDef.name : rawModelId,
-      contextWindow: typeof modelDef.contextWindow === 'number' ? modelDef.contextWindow : null,
-      maxTokens: typeof modelDef.maxTokens === 'number' ? modelDef.maxTokens : null,
-      cost: normalizeCost(modelDef.cost),
-      isFree: isFreeCost(normalizeCost(modelDef.cost)),
-      supportedLevels: deriveSupportedLevels(modelDef),
-      baseUrl: effectiveBaseUrl,
-      isLocal,
-      authType,
-    });
-  };
-
-  // 1. models.json providers (magpie first for backward-compatible ordering)
-  const providersMap =
-    modelsJson?.providers && typeof modelsJson.providers === 'object' ? modelsJson.providers : {};
-  const providerOrder = Object.keys(providersMap).sort((a, b) => {
-    if (a === 'magpie') return -1;
-    if (b === 'magpie') return 1;
-    return a.localeCompare(b);
-  });
-
-  for (const providerKey of providerOrder) {
-    const prov = providersMap[providerKey];
-    if (!prov || typeof prov !== 'object') continue;
-    if (Array.isArray(prov.models)) {
-      for (const m of prov.models) {
-        pushEntry({ provider: providerKey, modelDef: m, providerBaseUrl: prov.baseUrl });
-      }
-    }
-  }
-
-  // 2. models-store.json providers (dynamically synced native Pi catalogs for authenticated providers)
-  const storeObj =
-    modelsStoreJson && typeof modelsStoreJson === 'object' && !Array.isArray(modelsStoreJson)
-      ? modelsStoreJson
-      : {};
-  const coveredStoreProviders = new Set();
-  for (const providerKey of Object.keys(storeObj).sort()) {
-    const hasAuth = authTypes.has(providerKey);
-    const inModelsJson = Object.prototype.hasOwnProperty.call(providersMap, providerKey);
-    if (!hasAuth && !inModelsJson) continue;
-    const bucket = storeObj[providerKey];
-    const list = Array.isArray(bucket?.models) ? bucket.models : [];
-    if (list.length > 0) {
-      coveredStoreProviders.add(providerKey);
-    }
-    const provBaseUrl = providersMap[providerKey]?.baseUrl || null;
-    for (const m of list) {
-      pushEntry({ provider: providerKey, modelDef: m, providerBaseUrl: provBaseUrl });
-    }
-  }
-
-  // 3. Fallback to bundled Pi provider data for authenticated providers not yet in models-store.json
-  for (const providerKey of Array.from(authTypes.keys()).sort()) {
-    if (providerKey === 'magpie' || coveredStoreProviders.has(providerKey)) continue;
-    const existingForProvider = rawEntries.some((e) => e.provider === providerKey);
-    if (existingForProvider) continue;
-    const bundled = readBundledPiProviderModels(piAgentDir, version, providerKey);
-    const provBaseUrl = providersMap[providerKey]?.baseUrl || null;
-    for (const m of bundled) {
-      pushEntry({ provider: providerKey, modelDef: m, providerBaseUrl: provBaseUrl });
-    }
-  }
-
-  return rawEntries;
-}
-
 function readRawProfiles(profilesPath) {
   const parsed = safeReadJson(profilesPath);
-  if (!parsed || typeof parsed !== 'object') {
-    return { defaultReviewer: null, defaultWorker: null, testModel: null, models: {} };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { defaultReviewer: null, defaultWorker: null, testModel: null, models: Object.create(null) };
   }
-  const models =
+  const rawModels =
     parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)
       ? parsed.models
       : {};
+  const models = Object.create(null);
+  for (const [k, v] of Object.entries(rawModels)) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      models[k] = { ...v };
+    }
+  }
   return {
     defaultReviewer: typeof parsed.defaultReviewer === 'string' ? parsed.defaultReviewer : null,
     defaultWorker: typeof parsed.defaultWorker === 'string' ? parsed.defaultWorker : null,
     testModel: typeof parsed.testModel === 'string' ? parsed.testModel : null,
-    models: { ...models },
+    models,
+  };
+}
+
+function readRawProfilesStrict(profilesPath) {
+  let text;
+  try {
+    text = readFileSync(profilesPath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return {
+        extra: {},
+        defaultReviewer: null,
+        defaultWorker: null,
+        testModel: null,
+        models: Object.create(null),
+      };
+    }
+    throw new Error(`Failed to read profiles.json (${err?.code || 'READ_ERROR'}): refusing to overwrite.`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('profiles.json contains invalid JSON; refusing to overwrite existing configuration.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('profiles.json top-level value must be a JSON object; refusing to overwrite.');
+  }
+  const { defaultReviewer, defaultWorker, testModel, models: rawModels, ...extra } = parsed;
+  const models = Object.create(null);
+  if (rawModels && typeof rawModels === 'object' && !Array.isArray(rawModels)) {
+    for (const [k, v] of Object.entries(rawModels)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        models[k] = { ...v };
+      }
+    }
+  }
+  return {
+    extra,
+    defaultReviewer: typeof defaultReviewer === 'string' ? defaultReviewer : null,
+    defaultWorker: typeof defaultWorker === 'string' ? defaultWorker : null,
+    testModel: typeof testModel === 'string' ? testModel : null,
+    models,
   };
 }
 
@@ -377,9 +239,10 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
   const authSig = statSignature(authPath);
   const profilesSig = statSignature(profilesPath);
   const versionSig = statSignature(versionPath);
-  const binEnv = process.env.AGY_PI_BIN || '';
+  const binEnv = process.env.AGY_RELAY_PI_BIN || process.env.AGY_PI_BIN || '';
   const ocSig = getOpenCodeCatalogSignature();
-  const cacheKey = `${piAgentDir}|${profilesPath}|${binEnv}|${modelsSig}|${modelsStoreSig}|${authSig}|${profilesSig}|${versionSig}|${ocSig}`;
+  const zcSig = getZCodeCatalogSignature();
+  const cacheKey = `${piAgentDir}|${profilesPath}|${binEnv}|${modelsSig}|${modelsStoreSig}|${authSig}|${profilesSig}|${versionSig}|${ocSig}|${zcSig}`;
 
   if (!force && !refreshOpenCode && snapshotCache && snapshotCache.cacheKey === cacheKey) {
     return snapshotCache.snapshot;
@@ -403,13 +266,16 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
   });
 
   const ocCatalog = loadOpenCodeCatalog({ configDir, force: refreshOpenCode });
-  const combinedRaw = [...piRawModels, ...ocCatalog.models];
+  const zcCatalog = loadZCodeCatalog();
+  const combinedRaw = [...piRawModels, ...ocCatalog.models, ...zcCatalog.models];
 
   const profiles = readRawProfiles(profilesPath);
 
   const models = combinedRaw.map((m) => {
     const profileEntry =
-      profiles.models[m.id] && typeof profiles.models[m.id] === 'object'
+      Object.hasOwn(profiles.models, m.id) &&
+      profiles.models[m.id] &&
+      typeof profiles.models[m.id] === 'object'
         ? profiles.models[m.id]
         : {};
     const enabled = Boolean(profileEntry.enabled);
@@ -462,7 +328,7 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
   }
 
   const etag = createHash('sha1')
-    .update(`${cacheKey}|${binary || ''}|${ocCatalog.binary || ''}|${models.length}`)
+    .update(`${cacheKey}|${binary || ''}|${ocCatalog.binary || ''}|${zcCatalog.binary || ''}|${models.length}`)
     .digest('hex')
     .slice(0, 16);
 
@@ -476,6 +342,17 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
       installed: Boolean(ocCatalog.installed),
       binary: ocCatalog.binary,
       version: ocCatalog.version,
+    },
+    zcode: {
+      installed: Boolean(zcCatalog.installed),
+      mode: zcCatalog.mode || null,
+      binary: zcCatalog.binary || null,
+      entryScript: zcCatalog.entryScript || null,
+      appDir: zcCatalog.appDir || null,
+      appVersion: zcCatalog.appVersion || null,
+      version: zcCatalog.version || null,
+      bundledBuiltinPath: zcCatalog.bundledBuiltinPath || null,
+      keyringUrl: zcCatalog.keyringUrl || null,
     },
     baseUrl,
     gatewayHost,
@@ -496,11 +373,7 @@ export function resolveModelSelection(
   snapshot,
   { modelId = null, harness = null, mode = 'review', piAgentDir = resolvePiAgentDir() } = {}
 ) {
-  const normalizedHarness =
-    typeof harness === 'string' && harness.trim() ? harness.trim().toLowerCase() : null;
-  if (normalizedHarness && !['pi', 'opencode'].includes(normalizedHarness)) {
-    throw new Error(`Invalid harness "${harness}". Expected "pi" or "opencode".`);
-  }
+  const normalizedHarness = normalizeHarnessName(harness);
 
   const byId = new Map(snapshot.models.map((m) => [m.id, m]));
   const requested = typeof modelId === 'string' && modelId.trim() ? modelId.trim() : null;
@@ -510,7 +383,6 @@ export function resolveModelSelection(
     const exact = byId.get(requested);
     if (exact) {
       if (normalizedHarness && exact.harness !== normalizedHarness) {
-        // Check if caller passed --harness opencode --model <provider>/<id> which also exists in pi
         if (normalizedHarness === 'opencode' && !isOpenCodeModelId(requested)) {
           const ocMatch = byId.get(`${OPENCODE_ID_PREFIX}${requested}`);
           if (ocMatch) {
@@ -522,6 +394,20 @@ export function resolveModelSelection(
               isLocal: Boolean(ocMatch.isLocal),
               authType: ocMatch.authType || 'stored',
               catalogModel: ocMatch,
+            };
+          }
+        }
+        if (normalizedHarness === 'zcode' && !isZCodeModelId(requested)) {
+          const zcMatch = byId.get(`${ZCODE_ID_PREFIX}${requested}`);
+          if (zcMatch) {
+            return {
+              id: zcMatch.id,
+              harness: 'zcode',
+              provider: zcMatch.provider,
+              rawModelId: zcMatch.rawModelId,
+              isLocal: Boolean(zcMatch.isLocal),
+              authType: zcMatch.authType || 'api_key',
+              catalogModel: zcMatch,
             };
           }
         }
@@ -540,7 +426,42 @@ export function resolveModelSelection(
       };
     }
 
-    // 2. Explicit oc: prefix or --harness opencode
+    // 2a. Explicit zc: prefix or --harness zcode
+    if (isZCodeModelId(requested)) {
+      if (normalizedHarness && normalizedHarness !== 'zcode') {
+        throw new Error(
+          `Model "${requested}" belongs to harness "zcode", not "${normalizedHarness}".`
+        );
+      }
+    }
+    if (isZCodeModelId(requested) || normalizedHarness === 'zcode') {
+      const parsed = parseZCodeModelId(requested);
+      if (!parsed) {
+        throw new Error(
+          `Invalid ZCode model "${requested}". Expected format "zc:<provider>/<model>" or "--harness zcode --model <provider>/<model>".`
+        );
+      }
+      const zcMatch = byId.get(parsed.canonicalId) || null;
+      return {
+        id: zcMatch ? zcMatch.id : parsed.canonicalId,
+        harness: 'zcode',
+        provider: zcMatch ? zcMatch.provider : parsed.provider,
+        rawModelId: zcMatch ? zcMatch.rawModelId : parsed.rawModelId,
+        isLocal: zcMatch ? Boolean(zcMatch.isLocal) : parsed.provider === 'magpie',
+        authType:
+          zcMatch?.authType || (parsed.provider.startsWith('account:') ? 'oauth' : 'api_key'),
+        catalogModel: zcMatch,
+      };
+    }
+
+    // 2b. Explicit oc: prefix or --harness opencode
+    if (isOpenCodeModelId(requested)) {
+      if (normalizedHarness && normalizedHarness !== 'opencode') {
+        throw new Error(
+          `Model "${requested}" belongs to harness "opencode", not "${normalizedHarness}".`
+        );
+      }
+    }
     if (isOpenCodeModelId(requested) || normalizedHarness === 'opencode') {
       const parsed = parseOpenCodeModelId(requested);
       if (!parsed) {
@@ -560,10 +481,11 @@ export function resolveModelSelection(
       };
     }
 
-    // 3. Unambiguous shorthand fallback to OpenCode when --harness is omitted
+    // 3. Unambiguous shorthand fallback to OpenCode or ZCode when --harness is omitted
     if (!normalizedHarness) {
       const ocShorthand = byId.get(`${OPENCODE_ID_PREFIX}${requested}`);
-      if (ocShorthand) {
+      const zcShorthand = byId.get(`${ZCODE_ID_PREFIX}${requested}`);
+      if (ocShorthand && !zcShorthand) {
         return {
           id: ocShorthand.id,
           harness: 'opencode',
@@ -572,6 +494,17 @@ export function resolveModelSelection(
           isLocal: Boolean(ocShorthand.isLocal),
           authType: ocShorthand.authType || 'stored',
           catalogModel: ocShorthand,
+        };
+      }
+      if (zcShorthand && !ocShorthand) {
+        return {
+          id: zcShorthand.id,
+          harness: 'zcode',
+          provider: zcShorthand.provider,
+          rawModelId: zcShorthand.rawModelId,
+          isLocal: Boolean(zcShorthand.isLocal),
+          authType: zcShorthand.authType || 'api_key',
+          catalogModel: zcShorthand,
         };
       }
     }
@@ -708,15 +641,34 @@ export async function getFullState({ force = false, refreshOpenCode = false } = 
   });
 
   const models = snapshot.models.map((m) => {
-    const harnessInstalled = m.harness === 'opencode' ? snapshot.opencode.installed : snapshot.pi.installed;
-    const ready = harnessInstalled && (!m.isLocal || gatewayProbe.online);
-    return { ...m, ready };
+    const harnessInstalled =
+      m.harness === 'opencode'
+        ? snapshot.opencode.installed
+        : m.harness === 'zcode'
+          ? snapshot.zcode.installed
+          : snapshot.pi.installed;
+    const usesMagpieGateway =
+      m.isLocal &&
+      (m.provider === 'magpie' ||
+        (typeof m.baseUrl === 'string' &&
+          parseGatewayUrl(m.baseUrl).gatewayHost === snapshot.gatewayHost &&
+          parseGatewayUrl(m.baseUrl).gatewayPort === snapshot.gatewayPort));
+    const authReady = m.authReady !== false;
+    const ready = harnessInstalled && authReady && (!usesMagpieGateway || gatewayProbe.online);
+    return { ...m, authReady, ready };
   });
 
   return {
     ready: true,
     pi: snapshot.pi,
     opencode: snapshot.opencode,
+    zcode: {
+      installed: snapshot.zcode.installed,
+      mode: snapshot.zcode.mode,
+      binary: snapshot.zcode.binary,
+      appVersion: snapshot.zcode.appVersion,
+      version: snapshot.zcode.version,
+    },
     gateway: {
       host: snapshot.gatewayHost,
       port: snapshot.gatewayPort,
@@ -756,18 +708,23 @@ function withProfilesLock(profilesPath, fn) {
   const dir = dirname(profilesPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const lockPath = `${profilesPath}.lock`;
+  const ownerToken = `${process.pid}:${randomBytes(8).toString('hex')}`;
   let acquired = false;
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
-      closeSync(fd);
+      try {
+        writeFileSync(fd, ownerToken, 'utf8');
+      } finally {
+        closeSync(fd);
+      }
       acquired = true;
       break;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 5000) {
+        if (Date.now() - st.mtimeMs > 15000) {
           unlinkSync(lockPath);
           continue;
         }
@@ -785,9 +742,12 @@ function withProfilesLock(profilesPath, fn) {
     return fn();
   } finally {
     try {
-      unlinkSync(lockPath);
+      const currentOwner = readFileSync(lockPath, 'utf8').trim();
+      if (currentOwner === ownerToken) {
+        unlinkSync(lockPath);
+      }
     } catch {
-      // ignore
+      // ignore if already removed
     }
   }
 }
@@ -805,35 +765,42 @@ export function applyProfileAction(payload) {
     throw new Error('Missing modelId.');
   }
 
+  // Perform catalog discovery OUTSIDE profiles.json.lock so slow subprocesses never expire the lock
+  const snapshot = getCatalogSnapshot({ force: true });
+  const modelById = new Map(snapshot.models.map((m) => [m.id, m]));
+  let resolvedId = modelId.trim();
+  let catalogModel = modelById.get(resolvedId);
+  if (!catalogModel && !isOpenCodeModelId(resolvedId) && !isZCodeModelId(resolvedId)) {
+    const ocCandidate = modelById.get(`${OPENCODE_ID_PREFIX}${resolvedId}`);
+    const zcCandidate = modelById.get(`${ZCODE_ID_PREFIX}${resolvedId}`);
+    if (ocCandidate && !zcCandidate) {
+      resolvedId = ocCandidate.id;
+      catalogModel = ocCandidate;
+    } else if (zcCandidate && !ocCandidate) {
+      resolvedId = zcCandidate.id;
+      catalogModel = zcCandidate;
+    }
+  }
+
   const profilesPath = resolveProfilesPath();
-  return withProfilesLock(profilesPath, () => {
-    const snapshot = getCatalogSnapshot({ force: true });
-    const modelById = new Map(snapshot.models.map((m) => [m.id, m]));
-    let resolvedId = modelId.trim();
-    let catalogModel = modelById.get(resolvedId);
-    if (!catalogModel && !isOpenCodeModelId(resolvedId)) {
-      const ocCandidate = modelById.get(`${OPENCODE_ID_PREFIX}${resolvedId}`);
-      if (ocCandidate) {
-        resolvedId = ocCandidate.id;
-        catalogModel = ocCandidate;
+  withProfilesLock(profilesPath, () => {
+    const raw = readRawProfilesStrict(profilesPath);
+    const modelsMap = Object.create(null);
+    for (const [id, entry] of Object.entries(raw.models)) {
+      if (entry && typeof entry === 'object') {
+        modelsMap[id] = { ...entry };
       }
     }
-
-    const raw = readRawProfiles(profilesPath);
     const next = {
+      ...raw.extra,
       defaultReviewer: raw.defaultReviewer,
       ...(raw.defaultWorker ? { defaultWorker: raw.defaultWorker } : {}),
       ...(raw.testModel ? { testModel: raw.testModel } : {}),
-      models: {},
+      models: modelsMap,
     };
-    for (const [id, entry] of Object.entries(raw.models)) {
-      if (entry && typeof entry === 'object') {
-        next.models[id] = { ...entry };
-      }
-    }
 
     const ensureEntry = () => {
-      if (!next.models[resolvedId]) {
+      if (!Object.hasOwn(next.models, resolvedId)) {
         next.models[resolvedId] = {
           enabled: false,
           ...(catalogModel?.effectiveThinking ? { thinking: catalogModel.effectiveThinking } : {}),
@@ -885,7 +852,7 @@ export function applyProfileAction(payload) {
         if (enabled && !catalogModel) {
           throw new Error(`Unknown model: ${modelId}`);
         }
-        if (!enabled && !catalogModel && !next.models[resolvedId]) {
+        if (!enabled && !catalogModel && !Object.hasOwn(next.models, resolvedId)) {
           throw new Error(`Unknown model: ${modelId}`);
         }
         const entry = ensureEntry();
@@ -893,7 +860,7 @@ export function applyProfileAction(payload) {
 
         if (!enabled && next.defaultReviewer === resolvedId) {
           const nextEnabled = snapshot.models.find(
-            (m) => m.id !== resolvedId && Boolean(next.models[m.id]?.enabled)
+            (m) => m.id !== resolvedId && Object.hasOwn(next.models, m.id) && Boolean(next.models[m.id]?.enabled)
           );
           next.defaultReviewer = nextEnabled ? nextEnabled.id : null;
         } else if (enabled && !next.defaultReviewer) {
@@ -902,7 +869,7 @@ export function applyProfileAction(payload) {
 
         if (!enabled && next.defaultWorker === resolvedId) {
           const nextEnabled = snapshot.models.find(
-            (m) => m.id !== resolvedId && Boolean(next.models[m.id]?.enabled)
+            (m) => m.id !== resolvedId && Object.hasOwn(next.models, m.id) && Boolean(next.models[m.id]?.enabled)
           );
           next.defaultWorker = nextEnabled ? nextEnabled.id : null;
         } else if (enabled && !next.defaultWorker) {
@@ -929,6 +896,7 @@ export function applyProfileAction(payload) {
 
     writeProfilesAtomic(profilesPath, next);
     snapshotCache = null;
-    return getCatalogSnapshot({ force: true });
   });
+
+  return getCatalogSnapshot({ force: true });
 }

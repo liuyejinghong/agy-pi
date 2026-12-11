@@ -4,6 +4,7 @@
     : window.fetch.bind(window);
 
   const i18n = () =>
+    window.AgyRelayI18n ||
     window.AgyPiI18n || {
       PRESET_ROLES: ['方案审查', '代码审查', '长文本审查', '外部 Worker', '连通测试', 'Benchmark 评测'],
       getLang: () => 'zh',
@@ -125,6 +126,8 @@
     pollTimer: null,
     workersInFlight: false,
     workersReqSeq: 0,
+    detailReqSeq: 0,
+    usageReqSeq: 0,
     workersPollErrors: 0,
   };
 
@@ -259,6 +262,7 @@
   }
 
   async function loadWorkerDetail(jobId, { silent = false } = {}) {
+    const reqSeq = ++ui.detailReqSeq;
     try {
       const resp = await apiFetch(`/api/workers/detail?jobId=${encodeURIComponent(jobId)}`, {
         method: 'GET',
@@ -267,9 +271,11 @@
       if (!resp.ok || payload?.ok === false) {
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
+      if (reqSeq !== ui.detailReqSeq || ui.selectedJobId !== jobId) return;
       ui.selectedJobDetail = payload;
       if (!silent) render();
     } catch (err) {
+      if (reqSeq !== ui.detailReqSeq) return;
       if (!silent) {
         const msg = err instanceof Error ? err.message : String(err);
         setStatus(t('statusError', { error: msg }), 'err');
@@ -279,15 +285,19 @@
   }
 
   async function loadUsage({ silent = false } = {}) {
+    const reqSeq = ++ui.usageReqSeq;
+    const requestedDays = ui.usageDays;
     try {
-      const resp = await apiFetch(`/api/usage?days=${ui.usageDays}`, { method: 'GET' });
+      const resp = await apiFetch(`/api/usage?days=${requestedDays}`, { method: 'GET' });
       const payload = await resp.json();
       if (!resp.ok || payload?.ok === false) {
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
+      if (reqSeq !== ui.usageReqSeq || ui.usageDays !== requestedDays) return;
       ui.usage = payload;
       render();
     } catch (err) {
+      if (reqSeq !== ui.usageReqSeq) return;
       if (!silent) {
         const msg = err instanceof Error ? err.message : String(err);
         setStatus(t('statusError', { error: msg }), 'err');
@@ -389,13 +399,24 @@
     if (typeof model?.ready === 'boolean') return model.ready;
     const online = Boolean(ui.data?.gateway?.online);
     const harnessInstalled =
-      model?.harness === 'opencode' ? Boolean(ui.data?.opencode?.installed) : Boolean(ui.data?.pi?.installed);
-    return harnessInstalled && (!model?.isLocal || online);
+      model?.harness === 'opencode'
+        ? Boolean(ui.data?.opencode?.installed)
+        : model?.harness === 'zcode'
+          ? Boolean(ui.data?.zcode?.installed)
+          : Boolean(ui.data?.pi?.installed);
+    const authReady = model?.authReady !== false;
+    return harnessInstalled && authReady && (!model?.isLocal || online);
+  }
+
+  function formatHarnessShort(harness) {
+    if (harness === 'opencode') return 'oc';
+    if (harness === 'zcode') return 'zc';
+    return 'pi';
   }
 
   function formatHarnessTag(model) {
-    const h = model?.harness === 'opencode' ? 'oc' : 'pi';
-    const prov = model?.provider || 'magpie';
+    const h = formatHarnessShort(model?.harness);
+    const prov = model?.channel || model?.provider || 'magpie';
     return `${h} · ${prov}`;
   }
 
@@ -404,9 +425,10 @@
     const version = appEl?.dataset?.version || '';
     const pi = ui.data?.pi || {};
     const oc = ui.data?.opencode || {};
+    const zc = ui.data?.zcode || {};
     const gw = ui.data?.gateway || {};
     const online = Boolean(gw.online);
-    const anyHarness = Boolean(pi.installed || oc.installed);
+    const anyHarness = Boolean(pi.installed || oc.installed || zc.installed);
     const enabledModels = models.filter((m) => m.enabled);
     const readyCount = enabledModels.filter((m) => isModelReady(m)).length;
     const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
@@ -414,17 +436,19 @@
       ? `pi${pi.version ? ` ${pi.version}` : ''}`
       : t('piMissing');
     const ocText = oc.installed ? `oc${oc.version ? ` ${oc.version}` : ''}` : '';
+    const zcText = zc.installed ? `zc${zc.version ? ` ${zc.version}` : ''}` : '';
     const latency = online && gw.latencyMs != null ? ` ${gw.latencyMs}ms` : '';
     const gwTip = [
       piText,
       ocText,
+      zcText,
       `${t('gatewayLabel')} (${hostPort})`,
       `${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}`,
     ]
       .filter(Boolean)
       .join(' · ');
 
-    const headerOk = readyCount > 0 || online || oc.installed;
+    const headerOk = readyCount > 0 || online || oc.installed || zc.installed;
 
     return `
       <header class="panel-header">
@@ -437,6 +461,7 @@
                   <span class="dot ${!anyHarness ? 'dot-warn' : headerOk ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
                   <span class="mono">${esc(piText)}</span>
                   ${ocText ? `<span class="gw-sep">·</span><span class="mono">${esc(ocText)}</span>` : ''}
+                  ${zcText ? `<span class="gw-sep">·</span><span class="mono">${esc(zcText)}</span>` : ''}
                   <span class="gw-sep">·</span>
                   <span>${esc(online ? `Magpie${latency}` : t('offline'))}</span>
                 </span>`
@@ -647,7 +672,7 @@
                 <span class="dot ${statusDotClass(job.effectiveStatus)}" aria-hidden="true"></span>
                 <span class="worker-title truncate" title="${esc(job.title)}">${esc(job.title)}</span>
                 <span class="pill">${esc(statusLabel)}</span>
-                <span class="pill mono harness-pill is-${esc(job.harness || 'pi')}">${esc(job.harness === 'opencode' ? 'oc' : 'pi')}</span>
+                <span class="pill mono harness-pill is-${esc(job.harness || 'pi')}">${esc(formatHarnessShort(job.harness))}</span>
                 <span class="pill mono">${esc(job.preset || 'worker')}</span>
               </div>
               <div class="worker-actions">
@@ -670,7 +695,7 @@
               ${job.diffSummary?.filesChanged ? `<span>· ${esc(job.diffSummary.filesChanged)} files (+${esc(job.diffSummary.insertions)}/-${esc(job.diffSummary.deletions)})</span>` : ''}
             </div>
             <div class="worker-metrics tabular-nums">
-              <span class="metric-pill" title="${esc(t('metricTurns'))}">T:${esc(tel.turns || 0)}${tel.maxTurns ? `/${esc(tel.maxTurns)}` : ''}</span>
+              <span class="metric-pill" title="${esc(t('metricTurns'))}">T:${esc(tel.runTurns ?? tel.turns ?? 0)}${tel.maxTurns ? `/${esc(tel.maxTurns)}` : ''}${tel.turns && tel.runTurns != null && tel.turns > tel.runTurns ? ` (Σ${esc(tel.turns)})` : ''}</span>
               <span class="metric-pill" title="${esc(t('metricCtx'))}">Ctx:${esc(formatContextK(tel.peakContextTokens))}</span>
               <span class="metric-pill" title="${esc(t('metricCache'))}">Cache:${esc(formatPct(tel.cacheHitRate))}</span>
               <span class="metric-pill" title="${esc(t('metricSpeed'))}">${esc(speedStr)}</span>
@@ -828,6 +853,7 @@
                 <span class="dot ${dotClass}" aria-hidden="true"></span>
                 <span class="model-name">${esc(m.name || m.id)}</span>
                 <span class="pill mono harness-pill is-${esc(m.harness || 'pi')}">${esc(formatHarnessTag(m))}</span>
+                ${m.authHint ? `<span class="pill pill-badge tone-warn" title="${esc(m.authHint)}">${esc(t('loginNeeded'))}</span>` : ''}
                 ${isDefault ? `<span class="pill pill-badge tone-primary">${esc(t('defaultBadge'))}</span>` : ''}
                 ${isWorker ? `<span class="pill pill-badge tone-ok">${esc(t('workerBadge'))}</span>` : ''}
                 <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
@@ -877,6 +903,7 @@
     const filtered = disabledModels.filter((m) => {
       if (ui.modelFilter === 'pi' && m.harness !== 'pi') return false;
       if (ui.modelFilter === 'opencode' && m.harness !== 'opencode') return false;
+      if (ui.modelFilter === 'zcode' && m.harness !== 'zcode') return false;
       if (ui.modelFilter === 'free' && !(m.isFree || isFreeCost(m.cost))) return false;
       if (query) {
         const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.harness || ''}`.toLowerCase();
@@ -896,17 +923,18 @@
       groups.get(key).models.push(m);
     }
 
-    const groupPriority = (g) => {
-      if (g.harness === 'pi' && g.provider === 'google-ai-ultra') return 0;
-      if (g.harness === 'opencode' && g.provider === 'opencode') return 1;
-      if (g.harness === 'pi' && g.provider === 'magpie') return 2;
-      if (g.harness === 'pi' && g.provider === 'openai-codex') return 3;
-      if (g.harness === 'pi' && g.provider === 'opencode-go') return 4;
-      return g.harness === 'pi' ? 5 : 6;
+    const hasDefaultOrEnabled = (g) => {
+      if (g.models.some((m) => m.isDefault || m.isDefaultWorker)) return 0;
+      if (g.models.some((m) => m.enabled)) return 1;
+      if (g.models.some((m) => m.isFree)) return 2;
+      return 3;
     };
 
     const sortedGroups = Array.from(groups.values()).sort(
-      (a, b) => groupPriority(a) - groupPriority(b) || a.provider.localeCompare(b.provider)
+      (a, b) =>
+        hasDefaultOrEnabled(a) - hasDefaultOrEnabled(b) ||
+        a.harness.localeCompare(b.harness) ||
+        a.provider.localeCompare(b.provider)
     );
 
     const groupsHtml =
@@ -931,6 +959,7 @@
                     <div class="other-model-row">
                       <div class="other-model-left">
                         <span class="other-name">${esc(m.name || m.id)}</span>
+                        ${m.authHint ? `<span class="pill pill-badge tone-warn" title="${esc(m.authHint)}">${esc(t('loginNeeded'))}</span>` : ''}
                         <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
                       </div>
                       <div class="other-model-right tabular-nums">
@@ -943,7 +972,8 @@
                 })
                 .join('');
 
-              const hLabel = g.harness === 'opencode' ? 'OpenCode' : 'Pi';
+              const hLabel =
+                g.harness === 'opencode' ? 'OpenCode' : g.harness === 'zcode' ? 'ZCode' : 'Pi';
               return `
                 <div class="provider-group">
                   <div class="provider-group-header">
@@ -961,6 +991,7 @@
       { id: 'all', label: t('filterAll') },
       { id: 'pi', label: t('filterPi') },
       { id: 'opencode', label: t('filterOpenCode') },
+      { id: 'zcode', label: t('filterZCode') },
       { id: 'free', label: t('filterFree') },
     ];
 

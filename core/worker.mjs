@@ -25,6 +25,7 @@ import {
   acquireJobLock,
   appendJobEvent,
   appendUsageLedger,
+  assertSafeDirectoryAncestors,
   assertValidJobId,
   captureTreeSnapshot,
   checkWriteWhitelist,
@@ -40,7 +41,9 @@ import {
   resolveOpenCodeDbPath,
   resolveRuntimeDir,
   resolveSessionPath,
+  resolveZCodeDbPath,
   runVerificationCommand,
+  safeUnlinkUnderBase,
   writeJsonAtomic,
 } from './jobs.mjs';
 import { discoverHostMcpServers, startMcpBridge } from './mcp-bridge.mjs';
@@ -48,11 +51,22 @@ import {
   buildOpenCodeEnv,
   buildOpenCodeRunArgs,
   buildOpenCodeRuntimeConfig,
+  isLoopbackUrl,
   parseOpenCodeEvent,
   resolveOpenCodeConfigDir,
   resolveOpenCodeDataDir,
-} from './opencode.mjs';
-import { computeCompactionSettings, getPreset, resolveSkillPaths } from './presets.mjs';
+} from './harnesses/opencode.mjs';
+import {
+  copyPiModelsAndRewriteBaseUrl,
+  writePiSettings,
+  writePiSubagentsConfig,
+} from './harnesses/pi.mjs';
+import {
+  parseZCodeEvent,
+  prepareZCodeRuntime,
+  ZCODE_KEYRING_HOOK_PATH,
+} from './harnesses/zcode.mjs';
+import { getPreset, resolveSkillPaths } from './presets.mjs';
 import {
   buildScrubbedEnv,
   buildSeatbeltProfile,
@@ -67,6 +81,8 @@ import {
 } from './runner.mjs';
 
 const SIGKILL_GRACE_MS = 1500;
+const PIPE_DRAIN_GRACE_MS = 1500;
+const MAX_STDERR_CHARS = 32_768;
 const STATE_FLUSH_INTERVAL_MS = 1000;
 const MIN_GEN_DURATION_SEC = 0.2;
 const RETRY_ALERT_THRESHOLD = 3;
@@ -178,6 +194,7 @@ export async function runWorkerTask({
   let bridge = null;
   let child = null;
   let spawnedChildPid = null;
+  let spawnedChildStartTime = null;
   let timeoutHandle = null;
   let sigkillHandle = null;
   let onSigInt = null;
@@ -207,6 +224,8 @@ export async function runWorkerTask({
   let resolvedThinking = null;
   let opencodeSessionId = null;
   let opencodeSessionPersisted = false;
+  let zcodeSessionId = null;
+  let zcodeSessionPersisted = false;
 
   let runTurns = 0;
   let runFreshInput = 0;
@@ -223,7 +242,9 @@ export async function runWorkerTask({
   let actualThinking = null;
   let stopReason = null;
   let finalText = '';
+  let lastAssistantText = '';
   let eventError = null;
+  let unresolvedError = false;
   let timedOut = false;
   let maxTurnsReached = false;
   let abortedBySignal = null;
@@ -234,14 +255,16 @@ export async function runWorkerTask({
   let consecutiveToolErrors = 0;
   let alertState = null;
 
-  const terminateActiveProcess = () => {
-    verifyAbortController.abort();
+  // Terminates ONLY the harness child process tree (does NOT abort post-run --verify)
+  const terminateHarnessProcess = () => {
     if (spawnedChildPid) {
-      killProcessTree(spawnedChildPid, 'SIGTERM');
+      const pidToKill = spawnedChildPid;
+      const startTimeToMatch = spawnedChildStartTime;
+      killProcessTree(pidToKill, 'SIGTERM', { expectedStartTime: startTimeToMatch });
       if (!sigkillHandle) {
         sigkillHandle = setTimeout(() => {
-          if (spawnedChildPid) {
-            killProcessTree(spawnedChildPid, 'SIGKILL');
+          if (spawnedChildPid === pidToKill) {
+            killProcessTree(pidToKill, 'SIGKILL', { expectedStartTime: startTimeToMatch });
           }
         }, SIGKILL_GRACE_MS);
         sigkillHandle.unref();
@@ -252,7 +275,8 @@ export async function runWorkerTask({
   // Install signal handlers EARLY before copying credentials or spawning child
   const handleSignal = (sig) => {
     abortedBySignal = sig;
-    terminateActiveProcess();
+    verifyAbortController.abort();
+    terminateHarnessProcess();
   };
   onSigInt = () => handleSignal('SIGINT');
   onSigTerm = () => handleSignal('SIGTERM');
@@ -265,6 +289,13 @@ export async function runWorkerTask({
     let sessionPath = join(runtimeDir, 'session.jsonl');
     const ocDbPath = resolveOpenCodeDbPath(jobDir);
     const ocConfigPath = join(runtimeDir, 'opencode.json');
+    const zcDbPath = resolveZCodeDbPath(jobDir);
+
+    if (action === 'run' && existsSync(metaPath)) {
+      const err = new Error(`Worker job "${resolvedJobId}" already exists. Use action "resume" or choose a new jobId.`);
+      err.code = 'EEXIST';
+      throw err;
+    }
 
     if (action === 'resume') {
       frozenMeta = readJsonSafe(metaPath);
@@ -282,6 +313,15 @@ export async function runWorkerTask({
         try {
           const st = statSync(ocDbPath);
           sessionValid = st.isFile() && st.size > 0 && Boolean(opencodeSessionId);
+        } catch {
+          sessionValid = false;
+        }
+      } else if (targetHarness === 'zcode') {
+        zcodeSessionId = frozenMeta.zcodeSessionId || prevState.zcodeSessionId || null;
+        zcodeSessionPersisted = Boolean(zcodeSessionId);
+        try {
+          const st = statSync(zcDbPath);
+          sessionValid = st.isFile() && st.size > 0 && Boolean(zcodeSessionId);
         } catch {
           sessionValid = false;
         }
@@ -319,6 +359,9 @@ export async function runWorkerTask({
     const effectiveSubagents = action === 'resume' ? frozenMeta.subagents || 'off' : subagents;
     if (!['off', 'self'].includes(effectiveSubagents)) {
       throw new Error(`Invalid subagents "${effectiveSubagents}". Expected "off" or "self".`);
+    }
+    if (presetDef.id === 'clean-room' && effectiveSubagents !== 'off') {
+      throw new Error('Preset "clean-room" forbids subagents (cannot combine clean-room with subagents=self).');
     }
 
     const effectiveSandbox = action === 'resume' ? frozenMeta.sandbox || 'none' : sandbox;
@@ -362,6 +405,8 @@ export async function runWorkerTask({
         : typeof baseUrl === 'string' && baseUrl.trim()
           ? baseUrl.trim()
           : null;
+    const effectiveAllowImages =
+      action === 'resume' ? Boolean(frozenMeta.allowImages) : Boolean(allowImages);
     const effectiveMaxTurns =
       Number.isFinite(Number(maxTurns)) && Number(maxTurns) > 0
         ? Number(maxTurns)
@@ -415,9 +460,27 @@ export async function runWorkerTask({
       catalogModel = sel.catalogModel;
     }
 
+    if (effectiveBaseUrl) {
+      isLocalTarget = isLoopbackUrl(effectiveBaseUrl);
+    }
+
+    const effectiveEndpointUrl =
+      effectiveBaseUrl ||
+      catalogModel?.baseUrl ||
+      (targetProvider === 'magpie' ? snapshot.baseUrl : null);
+    const effectiveLocalPort = isLocalTarget
+      ? resolvePortFromBaseUrl(effectiveEndpointUrl, targetProvider === 'magpie' ? snapshot.gatewayPort : null)
+      : null;
+
     if (targetHarness === 'opencode') {
       if (!snapshot.opencode?.installed || !snapshot.opencode?.binary) {
         throw new Error('opencode binary not found. Install opencode or set AGY_OPENCODE_BIN.');
+      }
+    } else if (targetHarness === 'zcode') {
+      if (!snapshot.zcode?.installed || !snapshot.zcode?.binary) {
+        throw new Error(
+          'ZCode runtime not found. Install /Applications/ZCode.app or set AGY_ZCODE_BIN.'
+        );
       }
     } else {
       if (!snapshot.pi.installed || !snapshot.pi.binary) {
@@ -476,6 +539,7 @@ export async function runWorkerTask({
     }
 
     mkdirSync(jobDir, { recursive: true, mode: 0o700 });
+    assertSafeDirectoryAncestors(jobDir, 'runtime/agent');
     mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
     mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     mkdirSync(join(agentDir, 'agents'), { recursive: true, mode: 0o700 });
@@ -618,13 +682,16 @@ export async function runWorkerTask({
         if (existsSync(hostOcCfg)) ocAllowRead.push(hostOcCfg);
         if (existsSync(hostOcAuth)) ocAllowRead.push(hostOcAuth);
 
-        const gatewayPort = resolvePortFromBaseUrl(effectiveBaseUrl, snapshot.gatewayPort);
-        const allowedLocalPorts = [gatewayPort, ...(bridge ? [bridge.port] : [])];
+        const allowedLocalPorts = [
+          ...(effectiveLocalPort ? [effectiveLocalPort] : []),
+          ...(bridge ? [bridge.port] : []),
+        ];
         const profileText = buildSeatbeltProfile({
           harness: 'opencode',
           denyRoots: effectiveDenyRoots,
           allowReadFiles: ocAllowRead,
           extraRwSubpaths: [runtimeDir],
+          allowCwdWrite: Boolean(presetDef.allowWrite),
           allowedLocalPorts,
           allowRemoteNetwork: !isLocalTarget,
           strictSockets: true,
@@ -640,65 +707,107 @@ export async function runWorkerTask({
         spawnCmd = SEATBELT_BIN;
         spawnArgs = ['-f', profilePath, snapshot.opencode.binary, ...ocArgs];
       }
+    } else if (targetHarness === 'zcode') {
+      assertSafeDirectoryAncestors(jobDir, 'runtime/zcode-home/.zcode/v2');
+      const baseEnv = buildScrubbedEnv(null, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        baseEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runtimeDir, 'bin');
+        mkdirSync(binDir, { recursive: true, mode: 0o700 });
+        const pyLink = join(binDir, 'python');
+        try {
+          rmSync(pyLink, { force: true });
+        } catch {
+          // ignore
+        }
+        symlinkSync(python3Path, pyLink);
+        baseEnv.PATH = baseEnv.PATH ? `${binDir}${delimiter}${baseEnv.PATH}` : binDir;
+      }
+
+      const zcRuntime = prepareZCodeRuntime({
+        install: snapshot.zcode,
+        runtimeDir,
+        execCwd: effectiveCwd,
+        targetProvider,
+        rawModelId,
+        authType: targetAuthType,
+        thinking: resolvedThinking,
+        mode: 'worker',
+        allowWrite: Boolean(presetDef.allowWrite),
+        tools: presetDef.tools,
+        noTools: presetDef.tools.length === 0,
+        subagents: effectiveSubagents,
+        bridge,
+        allowWeb: presetDef.allowWeb,
+        webMode: effectiveWeb,
+        resolvedSkillPaths,
+        systemPrompt: systemAppendix,
+        baseUrl: effectiveBaseUrl,
+        baseEnv,
+        shouldStripProxy,
+        sessionId: action === 'resume' ? zcodeSessionId : null,
+        prompt: prompt.trim(),
+      });
+
+      spawnCmd = zcRuntime.command;
+      spawnArgs = zcRuntime.args;
+      spawnEnv = zcRuntime.env;
+
+      if (effectiveSandbox === 'seatbelt') {
+        const zcAllowReadFiles = [
+          ...effectiveAllowReadFiles,
+          ...zcRuntime.allowReadFiles,
+          ZCODE_KEYRING_HOOK_PATH,
+        ];
+        const zcAllowReadSubpaths = zcRuntime.appDir ? [zcRuntime.appDir] : [];
+        const allowedLocalPorts = [
+          ...(effectiveLocalPort ? [effectiveLocalPort] : []),
+          ...(bridge ? [bridge.port] : []),
+        ];
+        const profileText = buildSeatbeltProfile({
+          harness: 'zcode',
+          denyRoots: effectiveDenyRoots,
+          allowReadFiles: zcAllowReadFiles,
+          allowReadSubpaths: zcAllowReadSubpaths,
+          extraRwSubpaths: [runtimeDir],
+          allowCwdWrite: Boolean(presetDef.allowWrite),
+          allowedLocalPorts,
+          allowRemoteNetwork: !isLocalTarget,
+          strictSockets: true,
+          execCwd: effectiveCwd,
+          runDir: runtimeDir,
+          piBinary: zcRuntime.command,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents: effectiveSubagents,
+        });
+        const profilePath = join(jobDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, zcRuntime.command, ...zcRuntime.args];
+      }
     } else {
       const authTypes = readPiAuthTypes(sourceAgentDir);
       const useOAuthSymlink =
         targetAuthType === 'oauth' || authTypes.get(targetProvider) === 'oauth';
-      const authMount = mountPiAuth(sourceAgentDir, agentDir, { useOAuthSymlink });
+      const authMount = mountPiAuth(sourceAgentDir, agentDir, {
+        useOAuthSymlink,
+        targetProvider,
+        baseDir: jobDir,
+      });
 
-      const modelsSrc = join(sourceAgentDir, 'models.json');
-      const modelsDst = join(agentDir, 'models.json');
-      if (existsSync(modelsSrc)) {
-        cpSync(modelsSrc, modelsDst, { dereference: true });
-        chmodSync(modelsDst, 0o600);
-      }
-
-      const modelsStoreSrc = join(sourceAgentDir, 'models-store.json');
-      const modelsStoreDst = join(agentDir, 'models-store.json');
-      if (existsSync(modelsStoreSrc)) {
-        cpSync(modelsStoreSrc, modelsStoreDst, { dereference: true });
-        chmodSync(modelsStoreDst, 0o600);
-      }
-
-      if (effectiveBaseUrl) {
-        if (!existsSync(modelsDst)) {
-          throw new Error(`Cannot rewrite baseUrl: models.json not found in ${sourceAgentDir}`);
-        }
-        const modelsJson = JSON.parse(readFileSync(modelsDst, 'utf8'));
-        if (!modelsJson.providers || typeof modelsJson.providers !== 'object') {
-          modelsJson.providers = {};
-        }
-        if (targetProvider === 'magpie') {
-          if (!modelsJson.providers.magpie || typeof modelsJson.providers.magpie !== 'object') {
-            throw new Error('Cannot rewrite baseUrl: providers.magpie not found in models.json');
-          }
-          modelsJson.providers.magpie.baseUrl = effectiveBaseUrl;
-          if (Array.isArray(modelsJson.providers.magpie.models)) {
-            for (const m of modelsJson.providers.magpie.models) {
-              if (m && typeof m === 'object' && Object.prototype.hasOwnProperty.call(m, 'baseUrl')) {
-                m.baseUrl = effectiveBaseUrl;
-              }
-            }
-          }
-        } else {
-          if (
-            !modelsJson.providers[targetProvider] ||
-            typeof modelsJson.providers[targetProvider] !== 'object'
-          ) {
-            modelsJson.providers[targetProvider] = {};
-          }
-          modelsJson.providers[targetProvider].baseUrl = effectiveBaseUrl;
-          if (Array.isArray(modelsJson.providers[targetProvider].models)) {
-            for (const m of modelsJson.providers[targetProvider].models) {
-              if (m && typeof m === 'object' && Object.prototype.hasOwnProperty.call(m, 'baseUrl')) {
-                m.baseUrl = effectiveBaseUrl;
-              }
-            }
-          }
-        }
-        writeFileSync(modelsDst, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
-        chmodSync(modelsDst, 0o600);
-      }
+      copyPiModelsAndRewriteBaseUrl({
+        sourceAgentDir,
+        agentDir,
+        targetProvider,
+        baseUrl: effectiveBaseUrl,
+      });
 
       if (bridge) {
         writeFileSync(
@@ -710,23 +819,7 @@ export async function runWorkerTask({
       }
 
       if (effectiveSubagents === 'self') {
-        writeFileSync(
-          join(agentDir, 'subagents-lite.json'),
-          JSON.stringify(
-            {
-              agent: {
-                default: null,
-                includeContextFiles: false,
-                loadExtensionsImplicitly: false,
-                loadSkillsImplicitly: false,
-              },
-              concurrency: { default: 2 },
-            },
-            null,
-            2
-          ) + '\n',
-          { mode: 0o600 }
-        );
+        writePiSubagentsConfig(agentDir);
       }
 
       const cliTools = [...presetDef.tools];
@@ -742,33 +835,14 @@ export async function runWorkerTask({
         }
       }
 
-      const thinkingBudgets =
-        resolvedThinking === 'xhigh' || resolvedThinking === 'max'
-          ? (() => {
-              const targetBudget = resolvedThinking === 'max' ? 65536 : 32768;
-              const maxOut = catalogModel?.maxTokens;
-              const safeBudget =
-                typeof maxOut === 'number' && maxOut > 4096
-                  ? Math.max(16384, Math.min(targetBudget, maxOut - 4096))
-                  : targetBudget;
-              return { high: safeBudget };
-            })()
-          : null;
-
-      const settings = {
-        enableInstallTelemetry: false,
-        defaultProvider: targetProvider,
-        defaultModel: rawModelId,
-        ...(resolvedThinking ? { defaultThinkingLevel: resolvedThinking } : {}),
-        ...(thinkingBudgets ? { thinkingBudgets } : {}),
-        defaultProjectTrust: 'never',
-        quietStartup: true,
-        images: { blockImages: !allowImages },
+      writePiSettings({
+        agentDir,
+        targetProvider,
+        rawModelId,
+        resolvedThinking,
+        catalogModel,
+        allowImages: effectiveAllowImages,
         defaultTools: cliTools,
-        compaction: computeCompactionSettings(catalogModel),
-      };
-      writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', {
-        mode: 0o600,
       });
 
       const scrubbedEnv = buildScrubbedEnv(agentDir, {
@@ -841,8 +915,10 @@ export async function runWorkerTask({
         spawnEnv.HOME = safeRealpath(runHomeDir);
         spawnEnv.TMPDIR = safeRealpath(runTmpDir);
 
-        const gatewayPort = resolvePortFromBaseUrl(effectiveBaseUrl, snapshot.gatewayPort);
-        const allowedLocalPorts = [gatewayPort, ...(bridge ? [bridge.port] : [])];
+        const allowedLocalPorts = [
+          ...(effectiveLocalPort ? [effectiveLocalPort] : []),
+          ...(bridge ? [bridge.port] : []),
+        ];
         const extraRwSubpaths = [runtimeDir];
         const extraRwFiles = [];
         if (authMount.mode === 'symlink' && authMount.sourceRealPath) {
@@ -857,6 +933,7 @@ export async function runWorkerTask({
           allowReadFiles: effectiveAllowReadFiles,
           extraRwSubpaths,
           extraRwFiles,
+          allowCwdWrite: Boolean(presetDef.allowWrite),
           allowedLocalPorts,
           allowRemoteNetwork: !isLocalTarget,
           strictSockets: true,
@@ -921,6 +998,7 @@ export async function runWorkerTask({
       status: 'running',
       runSeq,
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
+      ...(zcodeSessionId ? { zcodeSessionId } : {}),
       supervisorPid: process.pid,
       supervisorStartTime: jobLock.payload.startTime || getProcessStartTime(process.pid),
       childPid: null,
@@ -934,7 +1012,7 @@ export async function runWorkerTask({
       currentActivity: 'Starting worker...',
       telemetry: buildTelemetryObject(),
       alert: null,
-      verification: prevState?.verification || null,
+      verification: null,
       diffSummary: prevState?.diffSummary || null,
       whitelistViolation: null,
       lastError: null,
@@ -964,6 +1042,9 @@ export async function runWorkerTask({
       if (opencodeSessionId) {
         currentState.opencodeSessionId = opencodeSessionId;
       }
+      if (zcodeSessionId) {
+        currentState.zcodeSessionId = zcodeSessionId;
+      }
       try {
         writeJsonAtomic(statePath, currentState);
       } catch {
@@ -984,15 +1065,17 @@ export async function runWorkerTask({
 
     if (child.pid) {
       spawnedChildPid = child.pid;
+      spawnedChildStartTime = getProcessStartTime(child.pid);
       currentState.childPid = child.pid;
-      currentState.childStartTime = getProcessStartTime(child.pid);
+      currentState.childStartTime = spawnedChildStartTime;
       flushState(true);
     }
 
     if (Number.isFinite(timeoutSec) && timeoutSec > 0) {
       timeoutHandle = setTimeout(() => {
         timedOut = true;
-        terminateActiveProcess();
+        verifyAbortController.abort();
+        terminateHarnessProcess();
       }, timeoutSec * 1000);
       timeoutHandle.unref();
     }
@@ -1009,9 +1092,17 @@ export async function runWorkerTask({
         actualThinking = msg.thinkingLevel;
       }
       if (typeof msg.stopReason === 'string' && msg.stopReason) stopReason = msg.stopReason;
-      if (typeof msg.errorMessage === 'string' && msg.errorMessage) eventError = msg.errorMessage;
-      const text = extractTextFromContent(msg.content);
+      const text = extractTextFromContent(msg.content).trim();
+      lastAssistantText = text;
       if (text) finalText = text;
+      if (typeof msg.errorMessage === 'string' && msg.errorMessage) {
+        eventError = msg.errorMessage;
+        unresolvedError = true;
+      } else if (msg.stopReason === 'error') {
+        unresolvedError = true;
+      } else if (text && (!msg.stopReason || msg.stopReason === 'stop' || msg.stopReason === 'end_turn')) {
+        unresolvedError = false;
+      }
 
       if (firstGenPerf !== null) {
         const deltaSec = (performance.now() - firstGenPerf) / 1000;
@@ -1082,6 +1173,21 @@ export async function runWorkerTask({
       }
     };
 
+    const persistZCodeSessionId = (sid) => {
+      if (!sid) return;
+      zcodeSessionId = sid;
+      currentState.zcodeSessionId = sid;
+      if (!zcodeSessionPersisted && frozenMeta) {
+        zcodeSessionPersisted = true;
+        frozenMeta.zcodeSessionId = sid;
+        try {
+          writeJsonAtomic(metaPath, frozenMeta);
+        } catch {
+          // non-fatal
+        }
+      }
+    };
+
     rl.on('line', (line) => {
       if (maxTurnsReached) return;
       const trimmed = line.trim();
@@ -1101,6 +1207,20 @@ export async function runWorkerTask({
           persistOpenCodeSessionId(parsed.sessionId);
         }
         if (parsed.kind === 'turn_start') {
+          if (effectiveMaxTurns > 0 && runTurns >= effectiveMaxTurns && !maxTurnsReached) {
+            maxTurnsReached = true;
+            alertState = {
+              level: 'warn',
+              code: 'MAX_TURNS_REACHED',
+              message: `Reached max turns limit (${effectiveMaxTurns}).`,
+            };
+            appendJobEvent(jobDir, {
+              type: 'max_turns_cutoff',
+              maxTurns: effectiveMaxTurns,
+            });
+            terminateHarnessProcess();
+            return;
+          }
           turnStartPerf = performance.now();
           firstGenPerf = null;
           ocStepTextParts = [];
@@ -1155,8 +1275,6 @@ export async function runWorkerTask({
           flushState(true);
         } else if (parsed.kind === 'turn_end') {
           runTurns += 1;
-          actualProvider = targetProvider;
-          actualModel = resolvedModel;
           stopReason = parsed.stopReason || stopReason;
           if (ttftMs === null) {
             ttftMs = Math.max(0, Math.round(performance.now() - turnStartPerf));
@@ -1175,8 +1293,13 @@ export async function runWorkerTask({
           runCacheWrite += u.cacheWrite;
           runOutput += u.output;
           runCostUsd += parsed.costUsd;
-          if (ocStepTextParts.length > 0) {
-            finalText = ocStepTextParts.join('\n');
+          const stepText = ocStepTextParts.join('\n').trim();
+          lastAssistantText = stepText;
+          if (stepText) {
+            finalText = stepText;
+          }
+          if (parsed.stopReason === 'stop' || parsed.stopReason === 'end_turn') {
+            unresolvedError = false;
           }
 
           appendJobEvent(jobDir, {
@@ -1186,7 +1309,14 @@ export async function runWorkerTask({
             outputTokens: u.output,
           });
           flushState(true);
-          if (effectiveMaxTurns > 0 && runTurns >= effectiveMaxTurns && !maxTurnsReached) {
+          const ocFinishedCleanly =
+            parsed.stopReason === 'stop' || parsed.stopReason === 'end_turn';
+          if (
+            effectiveMaxTurns > 0 &&
+            runTurns >= effectiveMaxTurns &&
+            !ocFinishedCleanly &&
+            !maxTurnsReached
+          ) {
             maxTurnsReached = true;
             alertState = {
               level: 'warn',
@@ -1197,11 +1327,139 @@ export async function runWorkerTask({
               type: 'max_turns_cutoff',
               maxTurns: effectiveMaxTurns,
             });
-            terminateActiveProcess();
+            terminateHarnessProcess();
           }
         } else if (parsed.kind === 'error') {
           eventError = parsed.message;
           stopReason = 'error';
+          unresolvedError = true;
+        }
+        return;
+      }
+
+      if (targetHarness === 'zcode') {
+        const parsed = parseZCodeEvent(event);
+        if (!parsed) return;
+        if (parsed.sessionId) {
+          persistZCodeSessionId(parsed.sessionId);
+        }
+        if (parsed.kind === 'model_observed') {
+          if (parsed.observedProviderId) actualProvider = parsed.observedProviderId;
+          if (parsed.observedModelId) actualModel = parsed.observedModelId;
+          // In-stream silent fallback guard
+          if (
+            (parsed.observedProviderId && parsed.observedProviderId !== targetProvider) ||
+            (parsed.observedModelId && parsed.observedModelId !== rawModelId)
+          ) {
+            eventError = `ZCode silently fell back from ${targetProvider}/${rawModelId} to ${parsed.observedProviderId || 'unknown'}/${parsed.observedModelId || 'unknown'}. Verify provider credentials or run zcode-login.`;
+            stopReason = 'error';
+            unresolvedError = true;
+            terminateHarnessProcess();
+            return;
+          }
+          if (typeof parsed.iteration === 'number') {
+            const nextIter = parsed.iteration + 1;
+            if (effectiveMaxTurns > 0 && nextIter > effectiveMaxTurns && !maxTurnsReached) {
+              maxTurnsReached = true;
+              alertState = {
+                level: 'warn',
+                code: 'MAX_TURNS_REACHED',
+                message: `Reached max turns limit (${effectiveMaxTurns}).`,
+              };
+              appendJobEvent(jobDir, {
+                type: 'max_turns_cutoff',
+                maxTurns: effectiveMaxTurns,
+              });
+              terminateHarnessProcess();
+              return;
+            }
+            if (nextIter > runTurns) {
+              runTurns = nextIter;
+              currentState.currentActivity = `Turn ${Number(prevTel.turns || 0) + runTurns} running...`;
+              flushState(false);
+            }
+          }
+        } else if (parsed.kind === 'turn_start') {
+          turnStartPerf = performance.now();
+          firstGenPerf = null;
+          ocStepTextParts = [];
+          currentState.currentActivity = `Turn ${Number(prevTel.turns || 0) + Math.max(1, runTurns)} thinking...`;
+          flushState(false);
+        } else if (parsed.kind === 'reasoning' || parsed.kind === 'text') {
+          const now = performance.now();
+          if (ttftMs === null) {
+            ttftMs = Math.max(0, Math.round(now - turnStartPerf));
+          }
+          if (firstGenPerf === null) {
+            firstGenPerf = now;
+          }
+          if (parsed.kind === 'text' && parsed.text) {
+            ocStepTextParts.push(parsed.text);
+            finalText = ocStepTextParts.join('');
+          }
+        } else if (parsed.kind === 'activity') {
+          currentState.currentActivity = parsed.label;
+          flushState(false);
+        } else if (parsed.kind === 'tool_use') {
+          const toolName = parsed.toolName || 'tool';
+          const redactedArgs = redactText(JSON.stringify(redactObject(parsed.args || {})), 120);
+          currentState.currentActivity = `Running ${toolName}`;
+          appendJobEvent(jobDir, {
+            type: 'tool_end',
+            tool: toolName,
+            summary: redactedArgs,
+            isError: parsed.isError,
+          });
+          if (parsed.isError) {
+            consecutiveToolErrors += 1;
+            if (consecutiveToolErrors >= RETRY_ALERT_THRESHOLD) {
+              alertState = {
+                level: 'warn',
+                code: 'RETRY_LOOP',
+                message: `${consecutiveToolErrors} consecutive tool errors (last: ${toolName})`,
+              };
+            }
+          } else {
+            consecutiveToolErrors = 0;
+            if (alertState?.code === 'RETRY_LOOP') {
+              alertState = null;
+            }
+          }
+          flushState(true);
+        } else if (parsed.kind === 'result') {
+          if (firstGenPerf !== null) {
+            const deltaSec = (performance.now() - firstGenPerf) / 1000;
+            if (deltaSec > 0) genDurationSec += deltaSec;
+            firstGenPerf = null;
+          }
+          runTurns = Math.max(runTurns, parsed.modelRequestCount || 1);
+          stopReason = parsed.stopReason || 'stop';
+          const u = parsed.usage;
+          if (u.contextUsed > runPeakContext) runPeakContext = u.contextUsed;
+          runFreshInput += u.input;
+          runCacheRead += u.cacheRead;
+          runCacheWrite += u.cacheWrite;
+          runOutput += u.output;
+          runCostUsd += parsed.costUsd || 0;
+          const resultText = parsed.text || ocStepTextParts.join('').trim();
+          lastAssistantText = resultText;
+          if (resultText) finalText = resultText;
+          if (stopReason === 'stop' || stopReason === 'end_turn') {
+            unresolvedError = false;
+          }
+          appendJobEvent(jobDir, {
+            type: 'turn_metrics',
+            turn: runTurns,
+            stopReason,
+            outputTokens: u.output,
+          });
+          flushState(true);
+        } else if (parsed.kind === 'error') {
+          if (parsed.observedProviderId) actualProvider = parsed.observedProviderId;
+          if (parsed.observedModelId) actualModel = parsed.observedModelId;
+          eventError = parsed.message;
+          stopReason = 'error';
+          unresolvedError = true;
         }
         return;
       }
@@ -1283,7 +1541,13 @@ export async function runWorkerTask({
           recordAssistantMessage(event.message);
         }
         flushState(true);
-        if (effectiveMaxTurns > 0 && runTurns >= effectiveMaxTurns && !maxTurnsReached) {
+        const piFinishedCleanly = stopReason === 'stop' || stopReason === 'end_turn';
+        if (
+          effectiveMaxTurns > 0 &&
+          runTurns >= effectiveMaxTurns &&
+          !piFinishedCleanly &&
+          !maxTurnsReached
+        ) {
           maxTurnsReached = true;
           alertState = {
             level: 'warn',
@@ -1294,7 +1558,7 @@ export async function runWorkerTask({
             type: 'max_turns_cutoff',
             maxTurns: effectiveMaxTurns,
           });
-          terminateActiveProcess();
+          terminateHarnessProcess();
         }
       } else if (
         event.type === 'compaction' ||
@@ -1308,8 +1572,9 @@ export async function runWorkerTask({
         for (let i = event.messages.length - 1; i >= 0; i -= 1) {
           const msg = event.messages[i];
           if (msg && msg.role === 'assistant') {
-            const text = extractTextFromContent(msg.content);
+            const text = extractTextFromContent(msg.content).trim();
             if (text) {
+              lastAssistantText = text;
               finalText = text;
               break;
             }
@@ -1317,59 +1582,108 @@ export async function runWorkerTask({
         }
       } else if (event.type === 'error') {
         eventError = event.message || event.error || JSON.stringify(event);
+        unresolvedError = true;
       }
     });
 
+    let stderrTotalChars = 0;
     child.stderr.on('data', (chunk) => {
-      stderrChunks.push(chunk.toString('utf8'));
+      const str = chunk.toString('utf8');
+      stderrChunks.push(str);
+      stderrTotalChars += str.length;
+      while (stderrTotalChars > MAX_STDERR_CHARS * 2 && stderrChunks.length > 1) {
+        const dropped = stderrChunks.shift();
+        stderrTotalChars -= dropped.length;
+      }
     });
 
     const { exitCode, signalCode, spawnError } = await new Promise((resolveExit) => {
       let done = false;
+      let drainTimer = null;
+      let observedExit = null;
       const finish = (info) => {
         if (done) return;
         done = true;
+        if (drainTimer) clearTimeout(drainTimer);
         resolveExit(info);
       };
+      child.once('exit', (code, signal) => {
+        observedExit = { exitCode: code, signalCode: signal };
+        if (!drainTimer) {
+          drainTimer = setTimeout(() => {
+            if (spawnedChildPid) {
+              killProcessTree(spawnedChildPid, 'SIGKILL', {
+                expectedStartTime: spawnedChildStartTime,
+              });
+            }
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            finish({ ...observedExit, spawnError: null });
+          }, PIPE_DRAIN_GRACE_MS);
+          drainTimer.unref();
+        }
+      });
       child.once('error', (err) => finish({ exitCode: null, signalCode: null, spawnError: err }));
       child.once('close', (code, signal) =>
-        finish({ exitCode: code, signalCode: signal, spawnError: null })
+        finish({
+          exitCode: code ?? observedExit?.exitCode ?? null,
+          signalCode: signal ?? observedExit?.signalCode ?? null,
+          spawnError: null,
+        })
       );
     });
 
     rl.close();
 
+    // Immediately sweep the harness process tree and clear PID BEFORE entering diff/verify
+    // so finally() can never signal a recycled PID minutes later.
+    if (sigkillHandle) {
+      clearTimeout(sigkillHandle);
+      sigkillHandle = null;
+    }
+    if (spawnedChildPid) {
+      killProcessTree(spawnedChildPid, 'SIGKILL', { expectedStartTime: spawnedChildStartTime });
+      spawnedChildPid = null;
+      spawnedChildStartTime = null;
+    }
+
     if (spawnError) {
       throw spawnError;
     }
 
-    // Diff & write whitelist verification
-    let diffResult = null;
-    let whitelistCheck = { ok: true, violations: [] };
-    if (presetDef.allowWrite && beforeTreeSnap.isGit && beforeTreeSnap.treeHash) {
+    const captureAndCheckDiff = () => {
+      if (!presetDef.allowWrite || !beforeTreeSnap.isGit || !beforeTreeSnap.treeHash) {
+        return { diff: null, whitelist: { ok: true, violations: [] } };
+      }
       const afterTreeSnap = captureTreeSnapshot(effectiveCwd);
       if (!afterTreeSnap.isGit || !afterTreeSnap.treeHash) {
-        if (effectiveAllowWrite.length > 0) {
-          whitelistCheck = { ok: false, violations: ['<snapshot-failed>'] };
-        }
-      } else {
-        diffResult = diffTreeSnapshots(
-          effectiveCwd,
-          beforeTreeSnap.treeHash,
-          afterTreeSnap.treeHash
-        );
-        writeJsonAtomic(diffPath, {
-          runSeq,
-          updatedAt: new Date().toISOString(),
-          ...diffResult,
-        });
-        whitelistCheck = checkWriteWhitelist(diffResult.files, effectiveAllowWrite);
+        return {
+          diff: null,
+          whitelist:
+            effectiveAllowWrite.length > 0
+              ? { ok: false, violations: ['<snapshot-failed>'] }
+              : { ok: true, violations: [] },
+        };
       }
-    }
+      const diff = diffTreeSnapshots(effectiveCwd, beforeTreeSnap.treeHash, afterTreeSnap.treeHash);
+      writeJsonAtomic(diffPath, {
+        runSeq,
+        updatedAt: new Date().toISOString(),
+        ...diff,
+      });
+      const whitelist = checkWriteWhitelist(diff.files, effectiveAllowWrite, {
+        cwd: effectiveCwd,
+      });
+      return { diff, whitelist };
+    };
+
+    // Diff & write whitelist verification before verify
+    let { diff: diffResult, whitelist: whitelistCheck } = captureAndCheckDiff();
 
     const piExitedOk =
       !timedOut &&
       !abortedBySignal &&
+      !unresolvedError &&
       (exitCode === 0 || maxTurnsReached) &&
       stopReason !== 'error';
 
@@ -1377,23 +1691,67 @@ export async function runWorkerTask({
     if (effectiveVerifyCmd && piExitedOk && whitelistCheck.ok) {
       currentState.currentActivity = `Verifying: ${redactText(effectiveVerifyCmd, 60)}`;
       flushState(true);
+      const verifyEnv = buildScrubbedEnv(null, { stripProxy: effectiveSandbox === 'seatbelt' });
+      let verifySandboxProfile = null;
+      if (effectiveSandbox === 'seatbelt') {
+        const verifyHome = join(runtimeDir, 'verify-home');
+        const verifyTmp = join(runtimeDir, 'verify-tmp');
+        mkdirSync(verifyHome, { recursive: true, mode: 0o700 });
+        mkdirSync(verifyTmp, { recursive: true, mode: 0o700 });
+        verifyEnv.HOME = safeRealpath(verifyHome);
+        verifyEnv.TMPDIR = safeRealpath(verifyTmp);
+        const verifyProfileText = buildSeatbeltProfile({
+          harness: 'verify',
+          denyRoots: effectiveDenyRoots,
+          allowReadFiles: effectiveAllowReadFiles,
+          extraRwSubpaths: [verifyHome, verifyTmp],
+          allowCwdWrite: Boolean(presetDef.allowWrite),
+          allowedLocalPorts: [],
+          allowRemoteNetwork: false,
+          strictSockets: true,
+          execCwd: effectiveCwd,
+          runDir: verifyTmp,
+          piBinary: '/bin/sh',
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents: 'off',
+        });
+        verifySandboxProfile = join(jobDir, 'verify-seatbelt.sb');
+        writeFileSync(verifySandboxProfile, verifyProfileText, { mode: 0o600 });
+      }
       verification = await runVerificationCommand(effectiveVerifyCmd, {
         cwd: effectiveCwd,
+        env: verifyEnv,
+        sandboxProfile: verifySandboxProfile,
         signal: verifyAbortController.signal,
       });
+      verification = { runSeq, ...verification };
       appendJobEvent(jobDir, {
         type: 'verification',
+        runSeq,
         ok: verification.ok,
         exitCode: verification.exitCode,
         durationMs: verification.durationMs,
       });
+
+      // Re-capture final diff & re-check write whitelist AFTER verification so verify side-effects are audited
+      if (presetDef.allowWrite && beforeTreeSnap.isGit && beforeTreeSnap.treeHash) {
+        const postVerify = captureAndCheckDiff();
+        diffResult = postVerify.diff;
+        whitelistCheck = postVerify.whitelist;
+      }
     }
 
-    const stderrText = stderrChunks.join('').trim();
+    const rawStderr = stderrChunks.join('');
+    const stderrText = redactText(
+      rawStderr.length > MAX_STDERR_CHARS ? rawStderr.slice(-MAX_STDERR_CHARS) : rawStderr,
+      1000
+    );
     // Re-evaluate timedOut & abortedBySignal AFTER verification finishes
     const cleanExecution =
       !timedOut &&
       !abortedBySignal &&
+      !unresolvedError &&
       (exitCode === 0 || maxTurnsReached) &&
       stopReason !== 'error';
     const overallOk =
@@ -1417,7 +1775,10 @@ export async function runWorkerTask({
       lastError = `Worker timed out after ${timeoutSec}s`;
     } else if (!cleanExecution) {
       finalStatus = 'failed';
-      lastError = eventError || stderrText || `exit code ${exitCode} (signal: ${signalCode || 'none'})`;
+      lastError = redactText(
+        eventError || stderrText || `exit code ${exitCode} (signal: ${signalCode || 'none'})`,
+        400
+      );
     } else if (!whitelistCheck.ok) {
       finalStatus = 'failed';
       lastError = `Write whitelist violation: ${whitelistCheck.violations.join(', ')}`;
@@ -1466,15 +1827,20 @@ export async function runWorkerTask({
       ...(lastError ? { error: redactText(lastError, 120) } : {}),
     });
 
-    const resolvedActualProvider = actualProvider || targetProvider;
+    const resolvedActualProvider =
+      actualProvider || (targetHarness === 'opencode' ? null : targetProvider);
     const formattedActualModel =
       targetHarness === 'opencode'
         ? resolvedModel
-        : resolvedActualProvider === 'magpie'
-          ? actualModel || rawModelId
-          : actualModel && !actualModel.includes('/')
-            ? `${resolvedActualProvider}/${actualModel}`
-            : actualModel || resolvedModel;
+        : targetHarness === 'zcode'
+          ? actualProvider && actualModel
+            ? `zc:${actualProvider}/${actualModel}`
+            : resolvedModel
+          : resolvedActualProvider === 'magpie'
+            ? actualModel || rawModelId
+            : actualModel && !actualModel.includes('/')
+              ? `${resolvedActualProvider}/${actualModel}`
+              : actualModel || resolvedModel;
 
     const result = {
       ok: overallOk,
@@ -1489,6 +1855,7 @@ export async function runWorkerTask({
       actualModel: formattedActualModel,
       actualThinking: actualThinking || resolvedThinking,
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
+      ...(zcodeSessionId ? { zcodeSessionId } : {}),
       stopReason,
       maxTurnsReached,
       turns: runTurns,
@@ -1555,22 +1922,25 @@ export async function runWorkerTask({
     if (onSigTerm) process.off('SIGTERM', onSigTerm);
 
     verifyAbortController.abort();
-    // Always sweep the entire child process group/tree so lingering descendants cannot survive
+    // Only sweep child process tree if harness is still tracked as live (verified by startTime)
     if (spawnedChildPid) {
-      killProcessTree(spawnedChildPid, 'SIGKILL');
+      killProcessTree(spawnedChildPid, 'SIGKILL', { expectedStartTime: spawnedChildStartTime });
+      spawnedChildPid = null;
+      spawnedChildStartTime = null;
     }
 
     if (bridge) {
       await bridge.close();
     }
 
-    // Remove ephemeral secret files (never following symlinks on auth.json)
-    for (const secretFile of [
-      join(agentDir, 'auth.json'),
-      join(agentDir, 'mcp.json'),
-      join(runtimeDir, 'opencode.json'),
+    // Remove ephemeral secret files safely (ancestor-symlink verified, never following leaf symlinks)
+    for (const relSecret of [
+      'runtime/agent/auth.json',
+      'runtime/agent/mcp.json',
+      'runtime/opencode.json',
+      'runtime/zcode-home/.zcode/v2/provider_config.json',
     ]) {
-      removeEphemeralFile(secretFile);
+      safeUnlinkUnderBase(jobDir, relSecret);
     }
 
     // Only append usage ledger if the run actually started (locks acquired + runSeq committed)
@@ -1579,11 +1949,15 @@ export async function runWorkerTask({
       const ledgerModel =
         targetHarness === 'opencode'
           ? resolvedModel
-          : ledgerProvider === 'magpie'
-            ? actualModel || rawModelId
-            : actualModel && !actualModel.includes('/')
-              ? `${ledgerProvider}/${actualModel}`
-              : actualModel || resolvedModel;
+          : targetHarness === 'zcode'
+            ? actualProvider && actualModel
+              ? `zc:${actualProvider}/${actualModel}`
+              : resolvedModel
+            : ledgerProvider === 'magpie'
+              ? actualModel || rawModelId
+              : actualModel && !actualModel.includes('/')
+                ? `${ledgerProvider}/${actualModel}`
+                : actualModel || resolvedModel;
       try {
         appendUsageLedger({
           idempotencyKey: `${resolvedJobId}#${runSeq}`,

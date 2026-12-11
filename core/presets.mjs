@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 
 export const WORKER_CHARTER = [
-  'You are an execution worker operating inside a managed Agy Pi runtime.',
+  'You are an execution worker operating inside a managed Agy Relay runtime.',
   'Follow these operating rules strictly:',
   '1. Read before editing. Inspect relevant files and existing conventions before making changes.',
   '2. Stay strictly inside the assigned Scope & Write Whitelist (if provided). Do not modify unrelated files or rewrite git history.',

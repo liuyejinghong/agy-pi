@@ -299,6 +299,7 @@ describe('dual-harness (native Pi + OpenCode)', () => {
       AGY_OPENCODE_BIN: process.env.AGY_OPENCODE_BIN,
       AGY_OPENCODE_CONFIG_DIR: process.env.AGY_OPENCODE_CONFIG_DIR,
       AGY_OPENCODE_DATA_DIR: process.env.AGY_OPENCODE_DATA_DIR,
+      AGY_ZCODE_BIN: process.env.AGY_ZCODE_BIN,
       HTTP_PROXY: process.env.HTTP_PROXY,
       HTTPS_PROXY: process.env.HTTPS_PROXY,
     };
@@ -426,6 +427,7 @@ describe('dual-harness (native Pi + OpenCode)', () => {
     process.env.AGY_OPENCODE_BIN = ocBin;
     process.env.AGY_OPENCODE_CONFIG_DIR = ocConfigDir;
     process.env.AGY_OPENCODE_DATA_DIR = ocDataDir;
+    process.env.AGY_ZCODE_BIN = 'none';
     process.env.HTTP_PROXY = 'http://127.0.0.1:7890';
     process.env.HTTPS_PROXY = 'http://127.0.0.1:7890';
   });

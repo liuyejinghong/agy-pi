@@ -1142,6 +1142,12 @@ details.pi-details > summary:hover {
   background: color-mix(in srgb, var(--pi-primary) 11%, transparent);
 }
 
+.harness-pill.is-zcode {
+  color: var(--pi-ok, #16a34a);
+  border-color: color-mix(in srgb, var(--pi-ok, #16a34a) 35%, transparent);
+  background: color-mix(in srgb, var(--pi-ok, #16a34a) 11%, transparent);
+}
+
 .model-filter-bar {
   display: flex;
   align-items: center;
