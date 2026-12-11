@@ -673,6 +673,8 @@ describe('dual-harness (native Pi + OpenCode)', () => {
       assert.equal(r1Info.agentPromptHasCharter, true);
       assert.equal(r1Info.agentPerm.edit, 'allow');
       assert.equal(r1Info.agentPerm['websearch*'], 'allow');
+      assert.equal(r1Info.agentPerm.webfetch, 'allow');
+      assert.equal(r1Info.agentPerm.websearch, 'allow');
 
       // Ephemeral runtime/opencode.json (holding bridge token) MUST be deleted in finally
       const jobDir = join(configDir, 'jobs', run1.jobId);

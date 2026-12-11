@@ -39,6 +39,8 @@ describe('core/mcp-bridge.mjs', () => {
         mcpServers: {
           exa_web_search: { url: 'https://mcp.example.com/exa', headers: { Authorization: 'Bearer ${TEST_KEY}' } },
           github_docs: { url: 'https://api.githubcopilot.com/mcp', deferred: true },
+          zhipu_reader: { url: 'https://mcp.example.com/reader' },
+          zhipu_zread: { url: 'https://mcp.example.com/zread' },
           magpie: { url: 'http://127.0.0.1:3425/mcp' },
           playwright: { url: 'http://127.0.0.1:9999/mcp' },
           'chrome-devtools': { url: 'http://127.0.0.1:9222/mcp' },
@@ -51,7 +53,7 @@ describe('core/mcp-bridge.mjs', () => {
 
     const servers = discoverHostMcpServers({ sourceAgentDir: agentDir });
     const names = servers.map((s) => s.name).sort();
-    assert.deepEqual(names, ['exa_web_search', 'github_docs']);
+    assert.deepEqual(names, ['exa_web_search', 'github_docs', 'zhipu_reader', 'zhipu_zread']);
     assert.equal(servers.find((s) => s.name === 'github_docs').deferred, true);
   });
 

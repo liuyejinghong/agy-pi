@@ -550,8 +550,9 @@ export function buildOpenCodePermissions({
         permission[`${name}*`] = 'allow';
         permission[`mcp_${name}*`] = 'allow';
       }
-    } else if (toolSet.has('bash') || toolSet.has('edit')) {
-      // Allow built-in webfetch/websearch for worker preset when web is enabled
+    }
+    if (toolSet.has('bash') || toolSet.has('edit')) {
+      // Allow built-in webfetch/websearch for worker preset alongside any bridged MCP servers
       permission.webfetch = 'allow';
       permission.websearch = 'allow';
     }

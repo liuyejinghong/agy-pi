@@ -15,6 +15,8 @@ export const DEFAULT_WEB_MCP_KEYWORDS = Object.freeze([
   'web',
   'search',
   'fetch',
+  'reader',
+  'zread',
   'github',
   'exa',
   'tavily',
