@@ -13,11 +13,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import {
+  annotateCatalogMirrors,
   applyProfileAction,
   getCatalogSnapshot,
   getFullState,
+  normalizeProviderKey,
   probeGateway,
   resolveConfigDir,
+  resolveModelSelection,
   resolvePiAgentDir,
   resolveProfilesPath,
 } from '../core/catalog.mjs';
@@ -378,5 +381,231 @@ describe('core/catalog.mjs', () => {
       'Plan',
       'Code',
     ]);
+  });
+
+  it('annotates cross-harness gateway mirrors, reflexive loops, and native proxies while keeping CLI resolution intact', () => {
+    const models = [
+      // Same local gateway (localhost vs 127.0.0.1) across pi, opencode, zcode
+      {
+        id: 'group/model-x',
+        rawModelId: 'group/model-x',
+        harness: 'pi',
+        provider: 'magpie',
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        isLocal: true,
+        authReady: true,
+      },
+      {
+        id: 'oc:magpie/group/model-x',
+        rawModelId: 'group/model-x',
+        harness: 'opencode',
+        provider: 'magpie',
+        baseUrl: 'http://localhost:3425/v1',
+        isLocal: true,
+        authReady: true,
+      },
+      {
+        id: 'zc:magpie/group/model-x',
+        rawModelId: 'group/model-x',
+        harness: 'zcode',
+        provider: 'magpie',
+        baseUrl: 'http://127.0.0.1:3425',
+        isLocal: true,
+        authReady: true,
+      },
+      // Shared opencode.ai origin: opencode public free > opencode-go > pi/opencode-go > zcode
+      {
+        id: 'oc:opencode/free-alpha',
+        rawModelId: 'free-alpha',
+        harness: 'opencode',
+        provider: 'opencode',
+        baseUrl: 'https://opencode.ai/inference/openai/v1',
+        isLocal: false,
+        isFree: true,
+        authReady: true,
+      },
+      {
+        id: 'oc:opencode-go/free-alpha',
+        rawModelId: 'free-alpha',
+        harness: 'opencode',
+        provider: 'opencode-go',
+        baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+        isLocal: false,
+        isFree: true,
+        authReady: true,
+      },
+      {
+        id: 'opencode-go/free-alpha',
+        rawModelId: 'free-alpha',
+        harness: 'pi',
+        provider: 'opencode-go',
+        baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+        isLocal: false,
+        isFree: true,
+        authReady: true,
+      },
+      {
+        id: 'zc:opencode-go-responses/free-alpha',
+        rawModelId: 'free-alpha',
+        harness: 'zcode',
+        provider: 'opencode-go-responses',
+        baseUrl: 'https://opencode.ai/zen/go/v1',
+        isLocal: false,
+        isFree: true,
+        authReady: true,
+      },
+      // Shared BigModel origin: ready ZCode account:* beats unready team plan AND pi/zai-coding-cn
+      {
+        id: 'zc:account:bigmodel-team-coding-plan/Model-Z',
+        rawModelId: 'Model-Z',
+        harness: 'zcode',
+        provider: 'account:bigmodel-team-coding-plan',
+        baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+        isLocal: false,
+        authReady: false,
+      },
+      {
+        id: 'zc:account:bigmodel-individual-coding-plan/Model-Z',
+        rawModelId: 'Model-Z',
+        harness: 'zcode',
+        provider: 'account:bigmodel-individual-coding-plan',
+        baseUrl: 'https://open.bigmodel.cn/api/anthropic',
+        isLocal: false,
+        authReady: true,
+      },
+      {
+        id: 'zai-coding-cn/model-z',
+        rawModelId: 'model-z',
+        harness: 'pi',
+        provider: 'zai-coding-cn',
+        baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+        isLocal: false,
+        authReady: true,
+      },
+      // Local gateway reflexive loop (zcode -> magpie -> zcode/Model-Z) and pi proxy (pi -> magpie -> zcode/Model-Z)
+      {
+        id: 'zcode/Model-Z',
+        rawModelId: 'zcode/Model-Z',
+        harness: 'pi',
+        provider: 'magpie',
+        baseUrl: 'http://127.0.0.1:3425',
+        isLocal: true,
+        authReady: true,
+      },
+      {
+        id: 'zc:magpie/zcode/Model-Z',
+        rawModelId: 'zcode/Model-Z',
+        harness: 'zcode',
+        provider: 'magpie',
+        baseUrl: 'http://127.0.0.1:3425',
+        isLocal: true,
+        authReady: true,
+      },
+      // Shared Google origin: OAuth free beats stored API key
+      {
+        id: 'google-ai-ultra/model-g',
+        rawModelId: 'model-g',
+        harness: 'pi',
+        provider: 'google-ai-ultra',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        isLocal: false,
+        isFree: true,
+        authType: 'oauth',
+        authReady: true,
+      },
+      {
+        id: 'oc:google/model-g',
+        rawModelId: 'model-g',
+        harness: 'opencode',
+        provider: 'google',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        isLocal: false,
+        isFree: false,
+        authType: 'stored',
+        authReady: true,
+      },
+    ];
+
+    annotateCatalogMirrors(models);
+    const byId = new Map(models.map((m) => [m.id, m]));
+
+    // Local gateway: pi wins
+    assert.equal(byId.get('group/model-x').isMirror, false);
+    assert.equal(byId.get('oc:magpie/group/model-x').isMirror, true);
+    assert.equal(byId.get('oc:magpie/group/model-x').mirrorReason, 'same_origin');
+    assert.equal(byId.get('oc:magpie/group/model-x').canonicalId, 'group/model-x');
+    assert.equal(byId.get('zc:magpie/group/model-x').isMirror, true);
+    assert.equal(byId.get('zc:magpie/group/model-x').canonicalId, 'group/model-x');
+
+    // opencode.ai: opencode public free wins
+    assert.equal(byId.get('oc:opencode/free-alpha').isMirror, false);
+    assert.equal(byId.get('oc:opencode-go/free-alpha').isMirror, true);
+    assert.equal(byId.get('opencode-go/free-alpha').isMirror, true);
+    assert.equal(byId.get('zc:opencode-go-responses/free-alpha').isMirror, true);
+
+    // BigModel: ready ZCode account wins over unready team plan AND pi/zai-coding-cn
+    const zcWinner = 'zc:account:bigmodel-individual-coding-plan/Model-Z';
+    assert.equal(byId.get(zcWinner).isMirror, false);
+    assert.equal(byId.get('zc:account:bigmodel-team-coding-plan/Model-Z').isMirror, true);
+    assert.equal(byId.get('zc:account:bigmodel-team-coding-plan/Model-Z').canonicalId, zcWinner);
+    assert.equal(byId.get('zai-coding-cn/model-z').isMirror, true);
+    assert.equal(byId.get('zai-coding-cn/model-z').canonicalId, zcWinner);
+
+    // Local gateway reflexive loop and native proxy
+    assert.equal(byId.get('zc:magpie/zcode/Model-Z').isMirror, true);
+    assert.equal(byId.get('zc:magpie/zcode/Model-Z').mirrorReason, 'reflexive_proxy');
+    assert.equal(byId.get('zc:magpie/zcode/Model-Z').canonicalId, zcWinner);
+    assert.equal(byId.get('zcode/Model-Z').isMirror, true);
+    assert.equal(byId.get('zcode/Model-Z').mirrorReason, 'proxied_native');
+    assert.equal(byId.get('zcode/Model-Z').canonicalId, zcWinner);
+
+    // Google: OAuth free wins over stored API key
+    assert.equal(byId.get('google-ai-ultra/model-g').isMirror, false);
+    assert.equal(byId.get('oc:google/model-g').isMirror, true);
+    assert.equal(byId.get('oc:google/model-g').canonicalId, 'google-ai-ultra/model-g');
+
+    // Explicit CLI resolution still resolves mirrored models without blocking
+    const resolvedMirror = resolveModelSelection(
+      { models, baseUrl: 'http://127.0.0.1:3425/v1' },
+      { modelId: 'zc:magpie/group/model-x' }
+    );
+    assert.equal(resolvedMirror.id, 'zc:magpie/group/model-x');
+    assert.equal(resolvedMirror.harness, 'zcode');
+  });
+
+  it('persists hiddenProviders via setProviderHidden and normalizes provider keys', () => {
+    assert.equal(normalizeProviderKey('opencode/google'), 'opencode::google');
+    assert.equal(
+      normalizeProviderKey('zcode/account:bigmodel-team-coding-plan'),
+      'zcode::account:bigmodel-team-coding-plan'
+    );
+    assert.equal(normalizeProviderKey('invalid/foo'), null);
+
+    let snap = applyProfileAction({
+      action: 'setProviderHidden',
+      providerKey: 'pi/magpie',
+      hidden: true,
+    });
+    assert.deepEqual(snap.hiddenProviders, ['pi::magpie']);
+    assert.equal(snap.models.every((m) => m.providerKey === 'pi::magpie' && m.providerHidden), true);
+
+    // Preserves hiddenProviders across unrelated model actions
+    snap = applyProfileAction({ action: 'setDefault', modelId: 'channel-a/model-pro' });
+    assert.deepEqual(snap.hiddenProviders, ['pi::magpie']);
+    assert.equal(snap.defaultReviewer, 'channel-a/model-pro');
+
+    // Unmute removes provider cleanly
+    snap = applyProfileAction({
+      action: 'setProviderHidden',
+      providerKey: 'pi::magpie',
+      hidden: false,
+    });
+    assert.deepEqual(snap.hiddenProviders, []);
+    assert.equal(snap.models.every((m) => !m.providerHidden), true);
+
+    assert.throws(
+      () => applyProfileAction({ action: 'setProviderHidden', providerKey: 'bad', hidden: true }),
+      /Invalid providerKey/
+    );
   });
 });

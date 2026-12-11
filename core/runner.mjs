@@ -76,6 +76,30 @@ const SIGKILL_GRACE_MS = 1500;
 const PIPE_DRAIN_GRACE_MS = 1500;
 const MAX_STDERR_CHARS = 32_768;
 const PING_DEFAULT_PROMPT = 'Reply with PONG and nothing else.';
+const PING_SYSTEM_PROMPT = 'Reply with PONG and nothing else.';
+const PING_THINKING_PRIORITY = [
+  'off',
+  'disabled',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+export function pickMinimalPingThinking(supportedLevels) {
+  if (!Array.isArray(supportedLevels) || supportedLevels.length === 0) return null;
+  const set = new Set(supportedLevels.map((lv) => String(lv || '').trim().toLowerCase()));
+  for (const candidate of PING_THINKING_PRIORITY) {
+    if (set.has(candidate)) {
+      const exact = supportedLevels.find((lv) => String(lv || '').trim().toLowerCase() === candidate);
+      return exact || candidate;
+    }
+  }
+  return supportedLevels[0] || null;
+}
 
 function isProcessAlive(pid) {
   try {
@@ -866,7 +890,10 @@ export async function runPiTask({
     }
     resolvedThinking = thinking;
   } else if (catalogModel) {
-    resolvedThinking = catalogModel.effectiveThinking;
+    resolvedThinking =
+      mode === 'ping'
+        ? pickMinimalPingThinking(catalogModel.supportedLevels)
+        : catalogModel.effectiveThinking;
   }
 
   const resolvedPrompt =
@@ -1023,11 +1050,12 @@ export async function runPiTask({
       const ocConfigPath = join(runDir, 'opencode.json');
       const ocDbPath = join(runDir, 'opencode.db');
       const agentName = mode === 'ping' ? 'agy-ping' : mode === 'review' ? 'agy-review' : 'agy-exec';
-      const ocTools = mode === 'ping' ? ['read'] : defaultTools;
+      const ocTools = mode === 'ping' ? [] : defaultTools;
       const ocConfig = buildOpenCodeRuntimeConfig({
         agentName,
+        systemPrompt: mode === 'ping' ? PING_SYSTEM_PROMPT : '',
         tools: ocTools,
-        noTools: ocTools.length === 0,
+        noTools: mode === 'ping' || ocTools.length === 0,
         subagents,
         allowWeb: mode === 'exec',
         webMode: mode === 'exec' ? 'auto' : 'off',
@@ -1257,6 +1285,7 @@ export async function runPiTask({
         targetProvider,
         '--model',
         rawModelId,
+        ...(mode === 'ping' ? ['--system-prompt', PING_SYSTEM_PROMPT] : []),
         ...(resolvedThinking ? ['--thinking', resolvedThinking] : []),
         ...toolArgs,
         ...extensionArgs,

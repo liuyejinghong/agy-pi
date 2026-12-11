@@ -40,6 +40,8 @@ Usage:
   agy-relay config enable <modelId> [--json]
   agy-relay config disable <modelId> [--json]
   agy-relay config set-roles <modelId> <role1,role2,...> [--json]
+  agy-relay config hide-provider <harness>/<provider> [--json]
+  agy-relay config unhide-provider <harness>/<provider> [--json]
   agy-relay zcode-login [bigmodel|zai]
   agy-relay migrate-data [--dry-run] [--json]
 `;
@@ -202,8 +204,12 @@ function formatStatusText(state, { harnessFilter = null } = {}) {
     }
   }
 
+  const visibleDisabled = disabled.filter(
+    (m) => !m.isMirror && !m.providerHidden && m.ready !== false
+  );
+  const foldedCount = disabled.length - visibleDisabled.length;
   const groupCounts = new Map();
-  for (const m of disabled) {
+  for (const m of visibleDisabled) {
     const key = `${m.harness}/${m.provider}`;
     groupCounts.set(key, (groupCounts.get(key) || 0) + 1);
   }
@@ -211,8 +217,9 @@ function formatStatusText(state, { harnessFilter = null } = {}) {
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([k, n]) => `${k}=${n}`)
     .join(', ');
+  const foldedNote = foldedCount > 0 ? ` (+${foldedCount} folded mirrors/unready/hidden)` : '';
   lines.push(
-    `Other available models: ${disabled.length}${groupSummary ? ` (${groupSummary})` : ''}`
+    `Other available models: ${visibleDisabled.length}${foldedNote}${groupSummary ? ` (${groupSummary})` : ''}`
   );
   return lines.join('\n');
 }
@@ -778,6 +785,38 @@ async function cmdConfig(argv) {
         .filter(Boolean);
       snapshot = applyProfileAction({ action: 'setRoles', modelId, roles });
       break;
+    }
+    case 'hide-provider': {
+      if (!modelId) throw new Error('Usage: agy-relay config hide-provider <harness>/<provider>');
+      snapshot = applyProfileAction({
+        action: 'setProviderHidden',
+        providerKey: modelId,
+        hidden: true,
+      });
+      if (opts.json) {
+        process.stdout.write(JSON.stringify({ ok: true, ...snapshot }, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `Muted provider ${modelId} (hiddenProviders=${(snapshot.hiddenProviders || []).length})\n`
+        );
+      }
+      return 0;
+    }
+    case 'unhide-provider': {
+      if (!modelId) throw new Error('Usage: agy-relay config unhide-provider <harness>/<provider>');
+      snapshot = applyProfileAction({
+        action: 'setProviderHidden',
+        providerKey: modelId,
+        hidden: false,
+      });
+      if (opts.json) {
+        process.stdout.write(JSON.stringify({ ok: true, ...snapshot }, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `Unmuted provider ${modelId} (hiddenProviders=${(snapshot.hiddenProviders || []).length})\n`
+        );
+      }
+      return 0;
     }
     default:
       throw new Error(`Unknown config subcommand: ${sub}`);

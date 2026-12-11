@@ -159,10 +159,178 @@ function safeReadJson(filePath) {
   }
 }
 
+export function normalizeProviderKey(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let harness = '';
+  let provider = '';
+  const dblIdx = trimmed.indexOf('::');
+  if (dblIdx > 0) {
+    harness = trimmed.slice(0, dblIdx).trim().toLowerCase();
+    provider = trimmed.slice(dblIdx + 2).trim();
+  } else {
+    const slashIdx = trimmed.indexOf('/');
+    if (slashIdx > 0) {
+      harness = trimmed.slice(0, slashIdx).trim().toLowerCase();
+      provider = trimmed.slice(slashIdx + 1).trim();
+    }
+  }
+  if (!['pi', 'opencode', 'zcode'].includes(harness) || !provider) return null;
+  return `${harness}::${provider}`;
+}
+
+function normalizeHiddenProviders(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  for (const item of list) {
+    const key = normalizeProviderKey(item);
+    if (key) seen.add(key);
+  }
+  return Array.from(seen).sort();
+}
+
+function extractUpstreamOrigin(baseUrl) {
+  if (typeof baseUrl !== 'string' || !baseUrl.trim()) return null;
+  try {
+    const u = new URL(baseUrl.trim());
+    let host = u.hostname.toLowerCase();
+    if (host === 'localhost' || host === '::1' || host === '[::1]') {
+      host = '127.0.0.1';
+    }
+    const port = u.port || (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '');
+    return port ? `${host}:${port}` : host;
+  } catch {
+    return null;
+  }
+}
+
+function getCanonicalOwnerRank(model, origin) {
+  const readyPenalty = model.authReady === false ? 1000 : 0;
+  const h = model.harness || 'pi';
+  const p = String(model.provider || '');
+
+  let affinity = 50;
+  if (origin === 'opencode.ai:443' || (origin && origin.endsWith('.opencode.ai:443'))) {
+    if (h === 'opencode' && p === 'opencode') affinity = 0;
+    else if (h === 'opencode') affinity = 1;
+    else if (h === 'pi') affinity = 2;
+    else affinity = 3;
+  } else if (origin === 'open.bigmodel.cn:443' || origin === 'api.z.ai:443') {
+    if (h === 'zcode' && p.startsWith('account:')) affinity = 0;
+    else if (h === 'zcode') affinity = 1;
+    else if (h === 'pi') affinity = 2;
+    else affinity = 3;
+  } else if (model.isLocal) {
+    affinity = h === 'pi' ? 0 : h === 'opencode' ? 1 : 2;
+  } else {
+    const authRank = model.authType === 'oauth' || model.isFree ? 0 : 10;
+    const harnessRank = h === 'pi' ? 0 : h === 'opencode' ? 1 : 2;
+    affinity = authRank + harnessRank;
+  }
+
+  return readyPenalty + affinity;
+}
+
+function compareCanonicalCandidates(a, b, origin) {
+  const rankDiff = getCanonicalOwnerRank(a, origin) - getCanonicalOwnerRank(b, origin);
+  if (rankDiff !== 0) return rankDiff;
+  const ctxDiff = Number(b.contextWindow || 0) - Number(a.contextWindow || 0);
+  if (ctxDiff !== 0) return ctxDiff;
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+
+export function annotateCatalogMirrors(models) {
+  if (!Array.isArray(models) || models.length === 0) return models;
+
+  for (const m of models) {
+    m.isMirror = false;
+    m.mirrorReason = null;
+    m.canonicalId = null;
+  }
+
+  // Pass 1: Same upstream origin + same rawModelId across harnesses/providers
+  const byOriginModel = new Map();
+  for (const m of models) {
+    const origin = extractUpstreamOrigin(m.baseUrl);
+    const rawKey = typeof m.rawModelId === 'string' ? m.rawModelId.trim().toLowerCase() : '';
+    if (!origin || !rawKey) continue;
+    const key = `${origin}::${rawKey}`;
+    if (!byOriginModel.has(key)) byOriginModel.set(key, { origin, items: [] });
+    byOriginModel.get(key).items.push(m);
+  }
+
+  for (const { origin, items } of byOriginModel.values()) {
+    if (items.length <= 1) continue;
+    const sorted = [...items].sort((a, b) => compareCanonicalCandidates(a, b, origin));
+    const winner = sorted[0];
+    for (let i = 1; i < sorted.length; i += 1) {
+      sorted[i].isMirror = true;
+      sorted[i].mirrorReason = 'same_origin';
+      sorted[i].canonicalId = winner.id;
+    }
+  }
+
+  // Pass 2: Local gateway reflexive loops (e.g. zcode -> magpie -> zcode/*)
+  // and local-gateway proxies that shadow an already-ready native harness model
+  const nativeLookup = new Map();
+  const registerNative = (key, candidate) => {
+    const existing = nativeLookup.get(key);
+    if (!existing) {
+      nativeLookup.set(key, candidate);
+      return;
+    }
+    const origin = extractUpstreamOrigin(candidate.baseUrl);
+    if (compareCanonicalCandidates(candidate, existing, origin) < 0) {
+      nativeLookup.set(key, candidate);
+    }
+  };
+
+  for (const m of models) {
+    if (m.isLocal || m.authReady === false) continue;
+    const leaf = typeof m.rawModelId === 'string' ? m.rawModelId.trim().toLowerCase() : '';
+    if (!leaf) continue;
+    registerNative(`${m.harness}::${leaf}`, m);
+    const provLower = String(m.provider || '').toLowerCase();
+    if (provLower === 'openai-codex' || provLower.endsWith('-codex')) {
+      registerNative(`codex::${leaf}`, m);
+    }
+  }
+
+  for (const m of models) {
+    if (!m.isLocal) continue;
+    const raw = typeof m.rawModelId === 'string' ? m.rawModelId.trim() : '';
+    const slashIdx = raw.indexOf('/');
+    if (slashIdx <= 0) continue;
+    const prefix = raw.slice(0, slashIdx).toLowerCase();
+    const leaf = raw.slice(slashIdx + 1).toLowerCase();
+    if (!leaf) continue;
+
+    const nativeMatch = nativeLookup.get(`${prefix}::${leaf}`) || null;
+    if (prefix === m.harness) {
+      m.isMirror = true;
+      m.mirrorReason = 'reflexive_proxy';
+      if (nativeMatch) m.canonicalId = nativeMatch.id;
+    } else if (!m.isMirror && nativeMatch && nativeMatch.id !== m.id) {
+      m.isMirror = true;
+      m.mirrorReason = 'proxied_native';
+      m.canonicalId = nativeMatch.id;
+    }
+  }
+
+  return models;
+}
+
 function readRawProfiles(profilesPath) {
   const parsed = safeReadJson(profilesPath);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { defaultReviewer: null, defaultWorker: null, testModel: null, models: Object.create(null) };
+    return {
+      defaultReviewer: null,
+      defaultWorker: null,
+      testModel: null,
+      hiddenProviders: [],
+      models: Object.create(null),
+    };
   }
   const rawModels =
     parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)
@@ -178,6 +346,7 @@ function readRawProfiles(profilesPath) {
     defaultReviewer: typeof parsed.defaultReviewer === 'string' ? parsed.defaultReviewer : null,
     defaultWorker: typeof parsed.defaultWorker === 'string' ? parsed.defaultWorker : null,
     testModel: typeof parsed.testModel === 'string' ? parsed.testModel : null,
+    hiddenProviders: normalizeHiddenProviders(parsed.hiddenProviders),
     models,
   };
 }
@@ -193,6 +362,7 @@ function readRawProfilesStrict(profilesPath) {
         defaultReviewer: null,
         defaultWorker: null,
         testModel: null,
+        hiddenProviders: [],
         models: Object.create(null),
       };
     }
@@ -207,7 +377,14 @@ function readRawProfilesStrict(profilesPath) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('profiles.json top-level value must be a JSON object; refusing to overwrite.');
   }
-  const { defaultReviewer, defaultWorker, testModel, models: rawModels, ...extra } = parsed;
+  const {
+    defaultReviewer,
+    defaultWorker,
+    testModel,
+    hiddenProviders,
+    models: rawModels,
+    ...extra
+  } = parsed;
   const models = Object.create(null);
   if (rawModels && typeof rawModels === 'object' && !Array.isArray(rawModels)) {
     for (const [k, v] of Object.entries(rawModels)) {
@@ -221,6 +398,7 @@ function readRawProfilesStrict(profilesPath) {
     defaultReviewer: typeof defaultReviewer === 'string' ? defaultReviewer : null,
     defaultWorker: typeof defaultWorker === 'string' ? defaultWorker : null,
     testModel: typeof testModel === 'string' ? testModel : null,
+    hiddenProviders: normalizeHiddenProviders(hiddenProviders),
     models,
   };
 }
@@ -270,6 +448,8 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
   const combinedRaw = [...piRawModels, ...ocCatalog.models, ...zcCatalog.models];
 
   const profiles = readRawProfiles(profilesPath);
+  const hiddenProviders = profiles.hiddenProviders || [];
+  const hiddenProviderSet = new Set(hiddenProviders);
 
   const models = combinedRaw.map((m) => {
     const profileEntry =
@@ -283,6 +463,7 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
       typeof profileEntry.thinking === 'string' ? profileEntry.thinking : null;
     const effectiveThinking = computeEffectiveThinking(configuredThinking, m.supportedLevels);
     const roles = normalizeRoles(profileEntry.roles);
+    const providerKey = `${m.harness || 'pi'}::${m.provider || 'magpie'}`;
 
     return {
       ...m,
@@ -291,8 +472,12 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
       effectiveThinking,
       configuredThinking,
       roles,
+      providerKey,
+      providerHidden: hiddenProviderSet.has(providerKey),
     };
   });
+
+  annotateCatalogMirrors(models);
 
   const enabledModels = models.filter((m) => m.enabled);
   const enabledById = new Map(enabledModels.map((m) => [m.id, m]));
@@ -360,6 +545,7 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
     defaultReviewer,
     defaultWorker,
     testModel,
+    hiddenProviders,
     models,
     updatedAt: new Date().toISOString(),
     etag,
@@ -679,6 +865,7 @@ export async function getFullState({ force = false, refreshOpenCode = false } = 
     defaultReviewer: snapshot.defaultReviewer,
     defaultWorker: snapshot.defaultWorker,
     testModel: snapshot.testModel,
+    hiddenProviders: snapshot.hiddenProviders || [],
     models,
     updatedAt: snapshot.updatedAt,
     etag: snapshot.etag,
@@ -761,6 +948,49 @@ export function applyProfileAction(payload) {
   if (typeof action !== 'string' || !action) {
     throw new Error('Missing profile action.');
   }
+
+  if (action === 'setProviderHidden') {
+    const rawKey =
+      typeof payload.providerKey === 'string' && payload.providerKey.trim()
+        ? payload.providerKey.trim()
+        : typeof payload.harness === 'string' && typeof payload.provider === 'string'
+          ? `${payload.harness}::${payload.provider}`
+          : '';
+    const providerKey = normalizeProviderKey(rawKey);
+    if (!providerKey) {
+      throw new Error(
+        `Invalid providerKey "${rawKey}". Expected "<pi|opencode|zcode>::<provider>" or "<pi|opencode|zcode>/<provider>".`
+      );
+    }
+    const hidden = Boolean(payload.hidden);
+    const profilesPath = resolveProfilesPath();
+    withProfilesLock(profilesPath, () => {
+      const raw = readRawProfilesStrict(profilesPath);
+      const hiddenSet = new Set(raw.hiddenProviders || []);
+      if (hidden) hiddenSet.add(providerKey);
+      else hiddenSet.delete(providerKey);
+      const nextHidden = Array.from(hiddenSet).sort();
+
+      const modelsMap = Object.create(null);
+      for (const [id, entry] of Object.entries(raw.models)) {
+        if (entry && typeof entry === 'object') {
+          modelsMap[id] = { ...entry };
+        }
+      }
+      const next = {
+        ...raw.extra,
+        defaultReviewer: raw.defaultReviewer,
+        ...(raw.defaultWorker ? { defaultWorker: raw.defaultWorker } : {}),
+        ...(raw.testModel ? { testModel: raw.testModel } : {}),
+        ...(nextHidden.length > 0 ? { hiddenProviders: nextHidden } : {}),
+        models: modelsMap,
+      };
+      writeProfilesAtomic(profilesPath, next);
+      snapshotCache = null;
+    });
+    return getCatalogSnapshot({ force: true });
+  }
+
   if (typeof modelId !== 'string' || !modelId.trim()) {
     throw new Error('Missing modelId.');
   }
@@ -796,6 +1026,7 @@ export function applyProfileAction(payload) {
       defaultReviewer: raw.defaultReviewer,
       ...(raw.defaultWorker ? { defaultWorker: raw.defaultWorker } : {}),
       ...(raw.testModel ? { testModel: raw.testModel } : {}),
+      ...(raw.hiddenProviders?.length ? { hiddenProviders: raw.hiddenProviders } : {}),
       models: modelsMap,
     };
 

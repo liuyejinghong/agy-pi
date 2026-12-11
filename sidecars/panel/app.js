@@ -115,13 +115,16 @@
     refreshing: false,
     mutating: false,
     testing: false,
+    pingResults: Object.create(null),
     lastFetchAt: 0,
     lastSyncLabel: '',
     statusTone: 'neutral',
     statusText: '',
     otherModelsOpen: false,
-    modelFilter: 'all', // 'all' | 'pi' | 'opencode' | 'free'
+    modelFilter: 'all', // 'all' | 'pi' | 'opencode' | 'zcode' | 'free'
     modelSearch: '',
+    showAllMirrors: false,
+    openProviderGroups: new Set(),
     editingRolesModelId: null,
     pollTimer: null,
     workersInFlight: false,
@@ -357,41 +360,122 @@
     }
   }
 
-  async function runConnectionTest() {
-    if (ui.testing) return;
-    ui.testing = true;
-    setStatus(t('statusTesting'), 'neutral');
+  async function pingSingleModel(modelId, { quietBanner = false } = {}) {
+    if (!modelId) return false;
+    if (ui.pingResults[modelId]?.status === 'testing') return false;
+    ui.pingResults[modelId] = { status: 'testing', at: Date.now() };
+    if (!quietBanner) {
+      setStatus(t('statusTestingModel', { model: modelId }), 'neutral');
+    }
     render();
 
     try {
-      const modelId = ui.data?.testModel || ui.data?.defaultReviewer || undefined;
       const resp = await apiFetch('/api/test-connection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(modelId ? { modelId } : {}),
+        body: JSON.stringify({ modelId }),
       });
       const res = await resp.json();
       if (!resp.ok || !res?.ok) {
         throw new Error(res?.error || `HTTP ${resp.status}`);
       }
+      const inputTokens = Number(res.freshInputTokens || 0) + Number(res.cacheReadTokens || 0);
+      const outputTokens = Number(res.outputTokens || 0);
+      const totalTokens = Number(res.totalTokens ?? inputTokens + outputTokens);
       const sec = res.durationMs != null ? (Number(res.durationMs) / 1000).toFixed(1) : '—';
-      setStatus(
-        t('statusTestOk', {
-          model: res.model || modelId || 'pi',
-          thinking: res.thinking || 'default',
-          sec,
-          cost: formatUsd(res.costUsd),
-        }),
-        'ok'
-      );
-      await loadState({ force: false, silent: true });
+      ui.pingResults[modelId] = {
+        status: 'ok',
+        durationMs: res.durationMs ?? null,
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        thinking: res.thinking || 'min',
+        costUsd: res.costUsd ?? 0,
+        at: Date.now(),
+      };
+      if (!quietBanner) {
+        setStatus(
+          t('statusTestOk', {
+            model: res.model || modelId,
+            thinking: res.thinking || 'min',
+            sec,
+            tokens: totalTokens,
+            cost: formatUsd(res.costUsd),
+          }),
+          'ok'
+        );
+      }
+      render();
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setStatus(t('statusTestFail', { error: msg }), 'err');
+      ui.pingResults[modelId] = {
+        status: 'fail',
+        error: msg,
+        at: Date.now(),
+      };
+      if (!quietBanner) {
+        setStatus(t('statusTestFail', { model: modelId, error: msg }), 'err');
+      }
+      render();
+      return false;
+    }
+  }
+
+  async function runConnectionTest() {
+    if (ui.testing) return;
+    const enabled = getModels().filter((m) => m.enabled);
+    if (enabled.length === 0) return;
+
+    ui.testing = true;
+    setStatus(t('statusTestingAll', { count: enabled.length }), 'neutral');
+    render();
+
+    let passed = 0;
+    const queue = enabled.map((m) => m.id);
+    const concurrency = Math.min(3, queue.length);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (queue.length > 0) {
+        const nextId = queue.shift();
+        if (!nextId) break;
+        const ok = await pingSingleModel(nextId, { quietBanner: true });
+        if (ok) passed += 1;
+      }
+    });
+
+    try {
+      await Promise.all(workers);
+      setStatus(
+        t('statusTestAllDone', { ok: passed, total: enabled.length }),
+        passed === enabled.length ? 'ok' : 'err'
+      );
+      await loadState({ force: false, silent: true });
     } finally {
       ui.testing = false;
       render();
     }
+  }
+
+  function renderPingBadge(modelId) {
+    const info = ui.pingResults[modelId];
+    if (!info) return '';
+    if (info.status === 'testing') {
+      return `<span class="pill pill-badge ping-badge is-testing">${esc(t('testing'))}</span>`;
+    }
+    if (info.status === 'ok') {
+      const sec = info.durationMs != null ? (Number(info.durationMs) / 1000).toFixed(1) : '—';
+      const tokShort = info.totalTokens > 0 ? ` · ${formatContextK(info.totalTokens)}t` : '';
+      const tip = t('pingDetailOk', {
+        thinking: info.thinking || 'min',
+        inTok: info.inputTokens ?? 0,
+        outTok: info.outputTokens ?? 0,
+        sec,
+        cost: formatUsd(info.costUsd),
+      });
+      return `<span class="pill pill-badge ping-badge is-ok tabular-nums" title="${esc(tip)}">✓ ${esc(sec)}s${esc(tokShort)}</span>`;
+    }
+    const tip = t('pingDetailFail', { error: info.error || 'unknown error' });
+    return `<span class="pill pill-badge ping-badge is-err" title="${esc(tip)}">✗ ${esc(t('pingFailShort'))}</span>`;
   }
 
   // ---------- Renderers ----------
@@ -473,8 +557,15 @@
             type="button"
             class="btn btn-compact ${headerOk ? 'tone-ok' : 'tone-err'}"
             data-action="test-conn"
-            ${ui.testing || !anyHarness ? 'disabled' : ''}
-          >${esc(ui.testing ? t('testing') : t('testConn'))}</button>
+            title="${esc(t('testAllEnabledTitle'))}"
+            ${ui.testing || !anyHarness || enabledModels.length === 0 ? 'disabled' : ''}
+          >${esc(
+            ui.testing
+              ? t('testing')
+              : enabledModels.length > 0
+                ? t('testAllEnabled', { count: enabledModels.length })
+                : t('testConn')
+          )}</button>
           <button
             type="button"
             class="icon-btn ${ui.refreshing ? 'is-spinning' : ''}"
@@ -856,11 +947,20 @@
                 ${m.authHint ? `<span class="pill pill-badge tone-warn" title="${esc(m.authHint)}">${esc(t('loginNeeded'))}</span>` : ''}
                 ${isDefault ? `<span class="pill pill-badge tone-primary">${esc(t('defaultBadge'))}</span>` : ''}
                 ${isWorker ? `<span class="pill pill-badge tone-ok">${esc(t('workerBadge'))}</span>` : ''}
+                ${renderPingBadge(m.id)}
                 <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
               </div>
               <div class="card-right tabular-nums">
                 <span class="meta-num" title="${esc(`${t('ctxPrefix')} ${ctxVal} · ${t('syncedFromMagpie')}`)}">${esc(ctxVal)}</span>
                 ${costStr ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(costStr)}</span>` : ''}
+                <button
+                  type="button"
+                  class="btn-ghost btn-ping-mini"
+                  data-action="ping-model"
+                  data-id="${esc(m.id)}"
+                  title="${esc(t('testModelTitle', { name: m.name || m.id }))}"
+                  ${ui.pingResults[m.id]?.status === 'testing' ? 'disabled' : ''}
+                >${esc(ui.pingResults[m.id]?.status === 'testing' ? '…' : t('testModelCardBtn'))}</button>
                 ${
                   !isDefault
                     ? `<button type="button" class="btn-ghost" data-action="set-default" data-id="${esc(m.id)}" ${ui.mutating ? 'disabled' : ''}>${esc(t('setDefault'))}</button>`
@@ -895,12 +995,29 @@
       .join('');
   }
 
+  function isModelFoldedByDefault(m) {
+    return Boolean(m.isMirror || m.providerHidden || m.ready === false);
+  }
+
+  function formatProviderKeyLabel(providerKey) {
+    const idx = String(providerKey || '').indexOf('::');
+    if (idx <= 0) return String(providerKey || '');
+    const h = providerKey.slice(0, idx);
+    const p = providerKey.slice(idx + 2);
+    const hLabel = h === 'opencode' ? 'OpenCode' : h === 'zcode' ? 'ZCode' : 'Pi';
+    return `${hLabel} · ${p}`;
+  }
+
   function renderOtherModels(disabledModels, enabledCount) {
     if (disabledModels.length === 0) return '';
     const isOpen = ui.otherModelsOpen || enabledCount === 0;
     const query = ui.modelSearch.trim().toLowerCase();
 
-    const filtered = disabledModels.filter((m) => {
+    const visiblePool = disabledModels.filter((m) => !isModelFoldedByDefault(m));
+    const foldedCount = disabledModels.length - visiblePool.length;
+    const activePool = ui.showAllMirrors ? disabledModels : visiblePool;
+
+    const matchesFilter = (m) => {
       if (ui.modelFilter === 'pi' && m.harness !== 'pi') return false;
       if (ui.modelFilter === 'opencode' && m.harness !== 'opencode') return false;
       if (ui.modelFilter === 'zcode' && m.harness !== 'zcode') return false;
@@ -910,7 +1027,13 @@
         if (!hay.includes(query)) return false;
       }
       return true;
-    });
+    };
+
+    const filtered = activePool.filter(matchesFilter);
+    const hiddenMatches =
+      !ui.showAllMirrors && foldedCount > 0
+        ? disabledModels.filter((m) => isModelFoldedByDefault(m) && matchesFilter(m)).length
+        : 0;
 
     const groups = new Map();
     for (const m of filtered) {
@@ -918,12 +1041,19 @@
       const prov = m.provider || 'magpie';
       const key = `${h}::${prov}`;
       if (!groups.has(key)) {
-        groups.set(key, { harness: h, provider: prov, models: [] });
+        groups.set(key, {
+          key,
+          harness: h,
+          provider: prov,
+          providerHidden: Boolean(m.providerHidden),
+          models: [],
+        });
       }
       groups.get(key).models.push(m);
     }
 
-    const hasDefaultOrEnabled = (g) => {
+    const groupPriority = (g) => {
+      if (g.providerHidden) return 4;
       if (g.models.some((m) => m.isDefault || m.isDefaultWorker)) return 0;
       if (g.models.some((m) => m.enabled)) return 1;
       if (g.models.some((m) => m.isFree)) return 2;
@@ -932,14 +1062,22 @@
 
     const sortedGroups = Array.from(groups.values()).sort(
       (a, b) =>
-        hasDefaultOrEnabled(a) - hasDefaultOrEnabled(b) ||
+        groupPriority(a) - groupPriority(b) ||
         a.harness.localeCompare(b.harness) ||
         a.provider.localeCompare(b.provider)
     );
 
+    const autoExpandGroups =
+      Boolean(query) || ui.modelFilter !== 'all' || sortedGroups.length <= 2;
+
     const groupsHtml =
       sortedGroups.length === 0
-        ? `<div class="drawer-empty">${esc(t('noMatchingModels'))}</div>`
+        ? hiddenMatches > 0
+          ? `<div class="drawer-empty">
+              <span>${esc(t('hiddenSearchMatches', { count: hiddenMatches }))}</span>
+              <button type="button" class="btn-inline-link" data-action="toggle-show-mirrors">${esc(t('showAllAction'))}</button>
+            </div>`
+          : `<div class="drawer-empty">${esc(t('noMatchingModels'))}</div>`
         : sortedGroups
             .map((g) => {
               const sortedModels = [...g.models].sort((a, b) => {
@@ -954,17 +1092,41 @@
                   const costStr = formatCost(m.cost);
                   const free = Boolean(m.isFree) || isFreeCost(m.cost);
                   const displayCost = costStr || (free ? t('free') : '');
+                  const mirrorBadge = m.isMirror
+                    ? `<span class="pill pill-badge tone-muted" title="${esc(
+                        m.canonicalId ? t('mirrorCanonicalTip', { id: m.canonicalId }) : ''
+                      )}">${esc(
+                        m.mirrorReason === 'reflexive_proxy'
+                          ? t('reflexiveProxyBadge')
+                          : t('mirrorBadge')
+                      )}</span>`
+                    : '';
+                  const unreadyBadge =
+                    !m.authHint && m.ready === false
+                      ? `<span class="pill pill-badge tone-warn">${esc(t('offlineBadge'))}</span>`
+                      : '';
 
                   return `
-                    <div class="other-model-row">
+                    <div class="other-model-row ${m.isMirror || m.providerHidden || m.ready === false ? 'is-folded-item' : ''}">
                       <div class="other-model-left">
                         <span class="other-name">${esc(m.name || m.id)}</span>
                         ${m.authHint ? `<span class="pill pill-badge tone-warn" title="${esc(m.authHint)}">${esc(t('loginNeeded'))}</span>` : ''}
+                        ${unreadyBadge}
+                        ${mirrorBadge}
+                        ${renderPingBadge(m.id)}
                         <span class="model-id mono truncate" title="${esc(m.id)}">${esc(m.id)}</span>
                       </div>
                       <div class="other-model-right tabular-nums">
                         <span class="meta-num">${esc(ctxVal)}</span>
                         ${displayCost ? `<span class="meta-cost ${free ? 'is-free' : ''}">${esc(displayCost)}</span>` : ''}
+                        <button
+                          type="button"
+                          class="btn-ghost btn-ping-mini"
+                          data-action="ping-model"
+                          data-id="${esc(m.id)}"
+                          title="${esc(t('testModelTitle', { name: m.name || m.id }))}"
+                          ${ui.pingResults[m.id]?.status === 'testing' ? 'disabled' : ''}
+                        >${esc(ui.pingResults[m.id]?.status === 'testing' ? '…' : t('testModelBtn'))}</button>
                         ${renderToggle(m)}
                       </div>
                     </div>
@@ -974,15 +1136,32 @@
 
               const hLabel =
                 g.harness === 'opencode' ? 'OpenCode' : g.harness === 'zcode' ? 'ZCode' : 'Pi';
+              const groupOpen = autoExpandGroups || ui.openProviderGroups.has(g.key);
+              const muteNext = g.providerHidden ? '0' : '1';
+              const muteLabel = g.providerHidden ? t('unmuteProviderBtn') : t('muteProviderBtn');
+              const muteTitle = g.providerHidden
+                ? t('unmuteProviderTitle', { provider: `${hLabel}/${g.provider}` })
+                : t('muteProviderTitle', { provider: `${hLabel}/${g.provider}` });
+
               return `
-                <div class="provider-group">
-                  <div class="provider-group-header">
+                <details class="provider-group ${g.providerHidden ? 'is-muted-group' : ''}" data-provider-group="${esc(g.key)}" ${groupOpen ? 'open' : ''}>
+                  <summary class="provider-group-header">
+                    <span class="provider-caret" aria-hidden="true"></span>
                     <span class="pill mono harness-pill is-${esc(g.harness)}">${esc(hLabel)}</span>
-                    <span class="provider-group-name mono">${esc(g.provider)}</span>
+                    <span class="provider-group-name mono truncate" title="${esc(g.provider)}">${esc(g.provider)}</span>
+                    ${g.providerHidden ? `<span class="pill pill-badge tone-muted">${esc(t('mutedBadge'))}</span>` : ''}
                     <span class="provider-group-count tabular-nums">${esc(g.models.length)}</span>
-                  </div>
+                    <button
+                      type="button"
+                      class="provider-mute-btn"
+                      data-action="toggle-provider-hidden"
+                      data-provider-key="${esc(g.key)}"
+                      data-hidden="${muteNext}"
+                      title="${esc(muteTitle)}"
+                    >${esc(muteLabel)}</button>
+                  </summary>
                   <div class="other-models-list">${rows}</div>
-                </div>
+                </details>
               `;
             })
             .join('');
@@ -995,10 +1174,39 @@
       { id: 'free', label: t('filterFree') },
     ];
 
+    const summaryLabel =
+      foldedCount > 0 && !ui.showAllMirrors
+        ? t('otherModelsFolded', { count: visiblePool.length, folded: foldedCount })
+        : t('otherModels', { count: disabledModels.length });
+
+    const mutedProviders = Array.isArray(ui.data?.hiddenProviders) ? ui.data.hiddenProviders : [];
+    const mutedStripHtml =
+      mutedProviders.length > 0 && !ui.showAllMirrors
+        ? `
+          <div class="muted-providers-bar">
+            <span class="muted-providers-label">${esc(t('mutedProvidersLabel'))}</span>
+            ${mutedProviders
+              .map(
+                (pk) => `
+                  <button
+                    type="button"
+                    class="muted-provider-chip mono"
+                    data-action="toggle-provider-hidden"
+                    data-provider-key="${esc(pk)}"
+                    data-hidden="0"
+                    title="${esc(t('unmuteProviderTitle', { provider: formatProviderKeyLabel(pk) }))}"
+                  >${esc(formatProviderKeyLabel(pk))} ×</button>
+                `
+              )
+              .join('')}
+          </div>
+        `
+        : '';
+
     return `
       <section class="other-models-card">
         <details class="pi-details" id="other-models-details" ${isOpen ? 'open' : ''}>
-          <summary>${esc(t('otherModels', { count: disabledModels.length }))}</summary>
+          <summary>${esc(summaryLabel)}</summary>
           <div class="model-filter-bar">
             <div class="effort-group" role="group">
               ${filters
@@ -1007,6 +1215,20 @@
                 )
                 .join('')}
             </div>
+            ${
+              foldedCount > 0
+                ? `<button
+                    type="button"
+                    class="effort-btn mirror-toggle-btn ${ui.showAllMirrors ? 'active' : ''}"
+                    data-action="toggle-show-mirrors"
+                    title="${esc(t('showMirrorsTitle'))}"
+                  >${esc(
+                    ui.showAllMirrors
+                      ? t('hideMirrorsBtn')
+                      : t('showMirrorsBtn', { count: foldedCount })
+                  )}</button>`
+                : ''
+            }
             <input
               type="search"
               id="model-search-input"
@@ -1017,6 +1239,7 @@
             />
           </div>
           <div class="provider-groups-list">${groupsHtml}</div>
+          ${mutedStripHtml}
         </details>
       </section>
     `;
@@ -1167,6 +1390,14 @@
         ui.otherModelsOpen = detailsEl.open;
       });
     }
+    root.querySelectorAll('details[data-provider-group]').forEach((groupEl) => {
+      groupEl.addEventListener('toggle', () => {
+        const key = groupEl.getAttribute('data-provider-group');
+        if (!key) return;
+        if (groupEl.open) ui.openProviderGroups.add(key);
+        else ui.openProviderGroups.delete(key);
+      });
+    });
   }
 
   function renderPreservingSearchFocus() {
@@ -1227,6 +1458,12 @@
 
     if (action === 'test-conn') {
       runConnectionTest();
+      return;
+    }
+
+    if (action === 'ping-model' && id) {
+      e.stopPropagation();
+      pingSingleModel(id);
       return;
     }
 
@@ -1317,6 +1554,30 @@
         ui.otherModelsOpen = true;
         render();
       }
+      return;
+    }
+
+    if (action === 'toggle-show-mirrors') {
+      ui.showAllMirrors = !ui.showAllMirrors;
+      ui.otherModelsOpen = true;
+      render();
+      return;
+    }
+
+    if (action === 'toggle-provider-hidden') {
+      e.preventDefault();
+      e.stopPropagation();
+      const providerKey = btn.getAttribute('data-provider-key');
+      const hidden = btn.getAttribute('data-hidden') === '1';
+      if (!providerKey) return;
+      const label = formatProviderKeyLabel(providerKey);
+      ui.otherModelsOpen = true;
+      mutateProfile(
+        { action: 'setProviderHidden', providerKey, hidden },
+        hidden
+          ? t('statusProviderMuted', { provider: label })
+          : t('statusProviderUnmuted', { provider: label })
+      );
       return;
     }
 

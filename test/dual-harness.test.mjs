@@ -575,7 +575,7 @@ describe('dual-harness (native Pi + OpenCode)', () => {
     assert.equal(pingInfo.hasPwdEnv, false);
     assert.equal(pingInfo.httpProxy, 'http://127.0.0.1:7890');
     assert.equal(pingInfo.disableProjectCfg, '1');
-    assert.deepEqual(pingInfo.agentPerm, { '*': 'deny', browser: 'deny', read: 'allow', webfetch: 'deny', websearch: 'deny' });
+    assert.deepEqual(pingInfo.agentPerm, { '*': 'deny', browser: 'deny' });
 
     // review with --at files and #variant thinking
     const revRes = await runPiTask({

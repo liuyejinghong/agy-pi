@@ -120,12 +120,20 @@ app.api(
           durationMs: res.durationMs ?? null,
         };
       }
+      const freshInputTokens = Number(res?.freshInputTokens || 0);
+      const cacheReadTokens = Number(res?.cacheReadTokens || 0);
+      const outputTokens = Number(res?.outputTokens || 0);
+      const totalTokens = freshInputTokens + cacheReadTokens + outputTokens;
       return {
         ok: true,
         harness: res?.harness || harness || null,
         model: res?.model || modelId || null,
         thinking: res?.actualThinking || res?.requestedThinking || null,
         durationMs: res?.durationMs ?? null,
+        freshInputTokens,
+        cacheReadTokens,
+        outputTokens,
+        totalTokens,
         costUsd: res?.costUsd ?? 0,
         reply: res?.finalText ?? res?.reply ?? res?.text ?? '',
       };

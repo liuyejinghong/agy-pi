@@ -31,28 +31,35 @@ export const ZCODE_KEYRING_HOOK_PATH = join(__dirname, 'zcode-keyring-hook.mjs')
 const DEFAULT_ZCODE_APP_DIR = '/Applications/ZCode.app';
 const CANONICAL_REASONING_ORDER = ['disabled', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
-// Internal ZCode management/scheduler tools always disallowed in automated runs
+// Internal ZCode management/scheduler/interactive tools always disallowed in automated runs
 export const ZCODE_INTERNAL_DISALLOWED_TOOLS = Object.freeze([
+  'AskUserQuestion',
+  'AmendWorkflow',
+  'CreateSession',
+  'CreateWorkflow',
   'CronCreate',
   'CronDelete',
   'CronList',
   'CronPauseSelf',
   'CronUpdate',
-  'CreateSession',
+  'FillWorkflowHole',
   'ForkSession',
+  'GoalRead',
   'InterruptSession',
   'ListProjects',
   'ListSessions',
+  'Memory',
+  'OffPeakCreate',
+  'OffPeakList',
   'OpenSession',
   'ReadSession',
+  'ReadSessionContext',
   'RenameSession',
   'SendToSession',
   'SetSessionArchived',
   'SetSessionPinned',
   'WaitSessions',
-  'OffPeakCreate',
-  'OffPeakList',
-  'Memory',
+  'submit_result',
 ]);
 
 const ZCODE_NO_PROXY_DEFAULTS = [
@@ -595,14 +602,27 @@ export function buildZCodeDisallowedTools({
       'Read',
       'Edit',
       'Write',
+      'ApplyPatch',
       'Glob',
       'Grep',
       'WebFetch',
       'WebSearch',
+      'web_search',
       'Agent',
+      'Task',
+      'SendMessage',
+      'RespondToCoordinator',
+      'TaskOutput',
+      'TaskStop',
       'Skill',
       'TodoWrite',
       'TodoRead',
+      'js',
+      'js_reset',
+      'js_add_node_module_dir',
+      'mcp__node_repl__js',
+      'mcp__node_repl__js_reset',
+      'mcp__node_repl__js_add_node_module_dir',
     ]) {
       disallowed.add(t);
     }
@@ -617,13 +637,29 @@ export function buildZCodeDisallowedTools({
   }
   if (!toolSet.has('edit')) disallowed.add('Edit');
   if (!toolSet.has('write')) disallowed.add('Write');
-  if (!toolSet.has('bash') && !toolSet.has('shell')) disallowed.add('Bash');
+  if (!toolSet.has('edit') && !toolSet.has('write')) {
+    disallowed.add('ApplyPatch');
+  }
+  if (!toolSet.has('bash') && !toolSet.has('shell')) {
+    disallowed.add('Bash');
+    disallowed.add('TaskOutput');
+    disallowed.add('TaskStop');
+    disallowed.add('js');
+    disallowed.add('js_reset');
+    disallowed.add('js_add_node_module_dir');
+    disallowed.add('mcp__node_repl__js');
+    disallowed.add('mcp__node_repl__js_reset');
+    disallowed.add('mcp__node_repl__js_add_node_module_dir');
+  }
   if (!toolSet.has('edit') && !toolSet.has('write') && !toolSet.has('bash')) {
     disallowed.add('TodoWrite');
     disallowed.add('TodoRead');
   }
   if (subagents !== 'self') {
     disallowed.add('Agent');
+    disallowed.add('Task');
+    disallowed.add('SendMessage');
+    disallowed.add('RespondToCoordinator');
   }
   if (!allowSkills) {
     disallowed.add('Skill');
@@ -631,6 +667,7 @@ export function buildZCodeDisallowedTools({
   if (!allowWeb || webMode === 'off') {
     disallowed.add('WebFetch');
     disallowed.add('WebSearch');
+    disallowed.add('web_search');
   }
 
   return Array.from(disallowed);

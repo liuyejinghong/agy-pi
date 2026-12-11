@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildSeatbeltProfile,
+  pickMinimalPingThinking,
   reapDeadRuns,
   runBenchMatrix,
   runPiTask,
@@ -461,6 +462,17 @@ describe('core/runner.mjs', () => {
     assert.equal(res.costUsd, 0.0069);
     assert.equal(res.finalText, 'PONG');
     assert.deepEqual(readdirSync(tmpRoot), []);
+
+    // Minimal ping thinking helper selects the lowest supported effort
+    assert.equal(pickMinimalPingThinking(['high', 'max', 'low']), 'low');
+    assert.equal(pickMinimalPingThinking(['low', 'minimal', 'off']), 'off');
+    assert.equal(pickMinimalPingThinking(['high', 'xhigh', 'minimal']), 'minimal');
+    assert.equal(pickMinimalPingThinking([]), null);
+
+    // Pinging a model configured at high/max defaults down to its lowest supported thinking
+    const hiModelPing = await runPiTask({ mode: 'ping', modelId: 'channel-a/model-pro', tmpRoot });
+    assert.equal(hiModelPing.ok, true);
+    assert.equal(hiModelPing.actualThinking, 'low');
   });
 
   it('runs review mode with read-only tools, env scrubbing, copied auth/models, and @files', async () => {
