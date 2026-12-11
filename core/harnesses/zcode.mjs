@@ -6,10 +6,15 @@ import {
   constants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -873,12 +878,50 @@ export function prepareZCodeRuntime({
   const hostCredPath = join(hostZCodeDir, 'v2', 'credentials.json');
   const hostCredSourcePath = join(hostZCodeDir, 'v2', 'credential-source');
   const allowReadFiles = [];
-  if (needsHostCredentials && existsSync(hostCredPath)) {
-    const realCred = safeRealpath(hostCredPath);
-    env.ZCODE_CREDENTIALS_FILE = realCred;
-    allowReadFiles.push(realCred);
+  const allowReadSubpaths = install.appDir ? [install.appDir] : [];
+  const extraPostRwSubpaths = [];
+  const hostCredRealPath =
+    needsHostCredentials && existsSync(hostCredPath) ? safeRealpath(hostCredPath) : null;
+  if (hostCredRealPath) {
+    env.ZCODE_CREDENTIALS_FILE = hostCredRealPath;
+    allowReadFiles.push(hostCredRealPath);
     if (existsSync(hostCredSourcePath)) {
       allowReadFiles.push(safeRealpath(hostCredSourcePath));
+    }
+    // ZCode's credential cipher acquires a directory advisory lock next to credentials.json
+    // during read-only OS-Keychain decryption; keep credentials.json itself strictly read-only.
+    extraPostRwSubpaths.push(`${hostCredRealPath}.keyring.lock`);
+
+    // macOS Security.framework resolves the user's login keychain relative to $HOME/Library/Keychains.
+    // Symlink only the read-only Keychains dir (and optional security plist) into isolated zcodeHome
+    // so host ~/.zcode/cli/config.json hooks/plugins stay completely isolated while Keychain works.
+    if (process.platform === 'darwin') {
+      const hostKeychainsDir = join(homedir(), 'Library', 'Keychains');
+      if (existsSync(hostKeychainsDir)) {
+        const realKeychainsDir = safeRealpath(hostKeychainsDir);
+        const zcLibDir = join(zcodeHome, 'Library');
+        mkdirSync(zcLibDir, { recursive: true, mode: 0o700 });
+        const kcLink = join(zcLibDir, 'Keychains');
+        try {
+          lstatSync(kcLink);
+          unlinkSync(kcLink);
+        } catch {}
+        symlinkSync(realKeychainsDir, kcLink);
+        allowReadSubpaths.push(realKeychainsDir);
+      }
+      const hostSecPlist = join(homedir(), 'Library', 'Preferences', 'com.apple.security.plist');
+      if (existsSync(hostSecPlist)) {
+        const realSecPlist = safeRealpath(hostSecPlist);
+        const zcPrefsDir = join(zcodeHome, 'Library', 'Preferences');
+        mkdirSync(zcPrefsDir, { recursive: true, mode: 0o700 });
+        const plistLink = join(zcPrefsDir, 'com.apple.security.plist');
+        try {
+          lstatSync(plistLink);
+          unlinkSync(plistLink);
+        } catch {}
+        symlinkSync(realSecPlist, plistLink);
+        allowReadFiles.push(realSecPlist);
+      }
     }
   }
 
@@ -946,9 +989,11 @@ export function prepareZCodeRuntime({
     dbPath,
     ephemeralPersonalRelPath: 'runtime/zcode-home/.zcode/v2/provider_config.json',
     allowReadFiles,
+    allowReadSubpaths,
+    extraPostRwSubpaths,
     appDir: install.appDir || null,
     needsHostCredentials,
-    hostCredRealPath: needsHostCredentials && existsSync(hostCredPath) ? safeRealpath(hostCredPath) : null,
+    hostCredRealPath,
   };
 }
 
@@ -1075,31 +1120,57 @@ export function runZCodeLogin(family = 'bigmodel') {
   }
 
   const hostZCodeDir = resolveZCodeDataDir();
+  const hostV2Dir = join(hostZCodeDir, 'v2');
+  mkdirSync(hostV2Dir, { recursive: true, mode: 0o700 });
+  const realHostV2Dir = safeRealpath(hostV2Dir);
+
   const env = { ...process.env };
   delete env.PWD;
-  env.ZCODE_CREDENTIALS_FILE = safeRealpath(join(hostZCodeDir, 'v2', 'credentials.json'));
-  if (install.bundledBuiltinPath) {
-    env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE = safeRealpath(install.bundledBuiltinPath);
-  }
-  if (install.mode === 'electron-app') {
-    env.ELECTRON_RUN_AS_NODE = '1';
-    if (install.keyringUrl) env.AGY_ZCODE_KEYRING_URL = install.keyringUrl;
-  }
+  env.ZCODE_CREDENTIALS_FILE = safeRealpath(join(realHostV2Dir, 'credentials.json'));
+  env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = safeRealpath(join(realHostV2Dir, 'provider_config.json'));
 
-  const cliArgs = normalizedFamily ? ['login', normalizedFamily] : ['login'];
-  const args =
-    install.mode === 'electron-app'
-      ? ['--import', ZCODE_KEYRING_HOOK_PATH, install.entryScript, ...cliArgs]
-      : cliArgs;
+  let loginTmpDir = null;
+  try {
+    if (install.bundledBuiltinPath && existsSync(install.bundledBuiltinPath)) {
+      const realBundled = safeRealpath(install.bundledBuiltinPath);
+      env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE = realBundled;
+      // ZCode CLI requires both ZCODE_BUILTIN_PROVIDER_CONFIG_FILE and
+      // ZCODE_PERSONAL_PROVIDER_CONFIG_FILE when invoked from ZCode.app's bundle;
+      // copy zcode-builtin.json to an ephemeral writable path so ZCode never tries
+      // to create lock/refresh files inside /Applications/ZCode.app.
+      loginTmpDir = mkdtempSync(join(tmpdir(), 'agy-relay-zcode-login-'));
+      chmodSync(loginTmpDir, 0o700);
+      const writableBuiltinPath = join(loginTmpDir, 'zcode-builtin.json');
+      copyFileSync(realBundled, writableBuiltinPath);
+      chmodSync(writableBuiltinPath, 0o600);
+      env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = safeRealpath(writableBuiltinPath);
+    }
+    if (install.mode === 'electron-app') {
+      env.ELECTRON_RUN_AS_NODE = '1';
+      if (install.keyringUrl) env.AGY_ZCODE_KEYRING_URL = install.keyringUrl;
+    }
 
-  const res = spawnSync(install.binary, args, {
-    cwd: homedir(),
-    env,
-    stdio: 'inherit',
-  });
-  return {
-    ok: res.status === 0,
-    exitCode: res.status ?? 1,
-    family: normalizedFamily || 'default',
-  };
+    const cliArgs = normalizedFamily ? ['login', normalizedFamily] : ['login'];
+    const args =
+      install.mode === 'electron-app'
+        ? ['--import', ZCODE_KEYRING_HOOK_PATH, install.entryScript, ...cliArgs]
+        : cliArgs;
+
+    const res = spawnSync(install.binary, args, {
+      cwd: homedir(),
+      env,
+      stdio: 'inherit',
+    });
+    return {
+      ok: res.status === 0,
+      exitCode: res.status ?? 1,
+      family: normalizedFamily || 'default',
+    };
+  } finally {
+    if (loginTmpDir) {
+      try {
+        rmSync(loginTmpDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
 }

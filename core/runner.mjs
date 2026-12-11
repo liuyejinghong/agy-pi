@@ -484,6 +484,7 @@ export function buildSeatbeltProfile({
   allowReadSubpaths = [],
   extraRwSubpaths = [],
   extraRwFiles = [],
+  extraPostRwSubpaths = [],
   protectWriteSubpaths = [],
   allowCwdWrite = true,
   allowedLocalPorts = null,
@@ -549,6 +550,26 @@ export function buildSeatbeltProfile({
     extraRwFileRealSet.add(real);
   }
 
+  const allowReadSubpathEntries = [];
+  const allowReadSubpathRealSet = new Set();
+  for (const sp of Array.isArray(allowReadSubpaths) ? allowReadSubpaths : []) {
+    if (typeof sp !== 'string' || !sp.trim()) continue;
+    const abs = resolve(sp.trim());
+    const real = safeRealpath(abs);
+    allowReadSubpathEntries.push(abs, real);
+    allowReadSubpathRealSet.add(real);
+  }
+
+  const extraPostRwSubpathEntries = [];
+  const extraPostRwSubpathRealSet = new Set();
+  for (const sp of Array.isArray(extraPostRwSubpaths) ? extraPostRwSubpaths : []) {
+    if (typeof sp !== 'string' || !sp.trim()) continue;
+    const abs = resolve(sp.trim());
+    const real = safeRealpath(abs);
+    extraPostRwSubpathEntries.push(abs, real);
+    extraPostRwSubpathRealSet.add(real);
+  }
+
   const ancestorSeeds = [
     execCwdAbs,
     execCwdReal,
@@ -562,8 +583,10 @@ export function buildSeatbeltProfile({
     nodePrefixAbs,
     nodePrefixReal,
     ...allowReadEntries,
+    ...allowReadSubpathEntries,
     ...extraRwEntries,
     ...extraRwFileEntries,
+    ...extraPostRwSubpathEntries,
   ];
   if (harness === 'pi' && subagents === 'self' && npmDirAbs) {
     ancestorSeeds.push(npmDirAbs, npmDirReal);
@@ -593,9 +616,8 @@ export function buildSeatbeltProfile({
   for (const realFile of allowReadRealSet) {
     addReadFilter(`(literal ${sbQuote(realFile)})`);
   }
-  for (const sp of Array.isArray(allowReadSubpaths) ? allowReadSubpaths : []) {
-    if (typeof sp !== 'string' || !sp.trim()) continue;
-    addReadFilter(`(subpath ${sbQuote(safeRealpath(sp.trim()))})`);
+  for (const realSp of allowReadSubpathRealSet) {
+    addReadFilter(`(subpath ${sbQuote(realSp)})`);
   }
 
   const rwSubpaths = Array.from(
@@ -668,6 +690,12 @@ export function buildSeatbeltProfile({
   if (extraRwFileRealSet.size > 0) {
     lines.push(
       `(allow file-read* file-write* ${Array.from(extraRwFileRealSet).map((p) => `(literal ${sbQuote(p)})`).join(' ')})`
+    );
+  }
+
+  if (extraPostRwSubpathRealSet.size > 0) {
+    lines.push(
+      `(allow file-read* file-write* ${Array.from(extraPostRwSubpathRealSet).map((p) => `(subpath ${sbQuote(p)})`).join(' ')})`
     );
   }
 
@@ -1128,12 +1156,17 @@ export async function runPiTask({
           ...zcRuntime.allowReadFiles,
           ZCODE_KEYRING_HOOK_PATH,
         ];
-        const zcAllowReadSubpaths = zcRuntime.appDir ? [zcRuntime.appDir] : [];
+        const zcAllowReadSubpaths = Array.isArray(zcRuntime.allowReadSubpaths)
+          ? zcRuntime.allowReadSubpaths
+          : zcRuntime.appDir
+            ? [zcRuntime.appDir]
+            : [];
         const profileText = buildSeatbeltProfile({
           harness: 'zcode',
           denyRoots,
           allowReadFiles: zcAllowReadFiles,
           allowReadSubpaths: zcAllowReadSubpaths,
+          extraPostRwSubpaths: zcRuntime.extraPostRwSubpaths || [],
           allowCwdWrite,
           allowedLocalPorts: effectiveLocalPort ? [effectiveLocalPort] : [],
           allowRemoteNetwork: !isLocalTarget,

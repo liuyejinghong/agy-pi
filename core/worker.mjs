@@ -765,7 +765,11 @@ export async function runWorkerTask({
           ...zcRuntime.allowReadFiles,
           ZCODE_KEYRING_HOOK_PATH,
         ];
-        const zcAllowReadSubpaths = zcRuntime.appDir ? [zcRuntime.appDir] : [];
+        const zcAllowReadSubpaths = Array.isArray(zcRuntime.allowReadSubpaths)
+          ? zcRuntime.allowReadSubpaths
+          : zcRuntime.appDir
+            ? [zcRuntime.appDir]
+            : [];
         const allowedLocalPorts = [
           ...(effectiveLocalPort ? [effectiveLocalPort] : []),
           ...(bridge ? [bridge.port] : []),
@@ -776,6 +780,7 @@ export async function runWorkerTask({
           allowReadFiles: zcAllowReadFiles,
           allowReadSubpaths: zcAllowReadSubpaths,
           extraRwSubpaths: [runtimeDir],
+          extraPostRwSubpaths: zcRuntime.extraPostRwSubpaths || [],
           allowCwdWrite: Boolean(presetDef.allowWrite),
           allowedLocalPorts,
           allowRemoteNetwork: !isLocalTarget,

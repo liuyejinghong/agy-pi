@@ -19,9 +19,11 @@ import {
   buildZCodeDisallowedTools,
   parseZCodeEvent,
   parseZCodeModelId,
+  prepareZCodeRuntime,
+  runZCodeLogin,
 } from '../core/harnesses/zcode.mjs';
 import { closeJob, readJobDetail, resolveJobDir } from '../core/jobs.mjs';
-import { runPiTask } from '../core/runner.mjs';
+import { buildSeatbeltProfile, runPiTask } from '../core/runner.mjs';
 import { runWorkerTask } from '../core/worker.mjs';
 
 const tempDirs = [];
@@ -547,6 +549,142 @@ describe('ZCode 3rd harness adapter', () => {
       assert.equal(cutRes.status, 'idle');
     } finally {
       await new Promise((r) => upstream.close(r));
+    }
+  });
+
+  it('runZCodeLogin passes both builtin writable copy and personal provider config env vars and cleans up temp dir', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-zcode-login-test-'));
+    tempDirs.push(root);
+    const zcodeDir = join(root, 'zcode-data');
+    const bundledPath = join(root, 'zcode-builtin.json');
+    writeFileSync(bundledPath, JSON.stringify({ config: { providerConfigRules: {} } }), 'utf8');
+
+    const inspectOut = join(root, 'login-env.json');
+    const mockBin = join(root, 'mock-zcode-login');
+    writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+fs.writeFileSync(${JSON.stringify(inspectOut)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  creds: process.env.ZCODE_CREDENTIALS_FILE || null,
+  personal: process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE || null,
+  builtin: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE || null,
+  bundled: process.env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE || null,
+  builtinExists: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ? fs.existsSync(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE) : false,
+  builtinDir: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ? path.dirname(process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE) : null,
+}));
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+    chmodSync(mockBin, 0o755);
+
+    process.env.AGY_ZCODE_BIN = mockBin;
+    process.env.AGY_ZCODE_DIR = zcodeDir;
+    process.env.AGY_ZCODE_BUILTIN_FILE = bundledPath;
+
+    const res = runZCodeLogin('bigmodel');
+    assert.equal(res.ok, true);
+    assert.equal(res.family, 'bigmodel');
+
+    const captured = JSON.parse(readFileSync(inspectOut, 'utf8'));
+    assert.deepEqual(captured.argv, ['login', 'bigmodel']);
+    assert.ok(captured.creds?.endsWith('/v2/credentials.json'));
+    assert.ok(captured.personal?.endsWith('/v2/provider_config.json'));
+    assert.ok(captured.bundled?.endsWith('/zcode-builtin.json'));
+    assert.ok(captured.builtin && captured.builtin !== captured.bundled);
+    assert.equal(captured.builtinExists, true);
+    // Temp login directory must be removed after runZCodeLogin returns
+    assert.equal(existsSync(captured.builtinDir), false);
+  });
+
+  it('prepareZCodeRuntime carves out keyring.lock subpath and macOS Keychains idempotently for account OAuth providers', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-zcode-oauth-sb-'));
+    tempDirs.push(root);
+    const prevHome = process.env.HOME;
+    try {
+      const fakeHome = join(root, 'home');
+      const zcV2 = join(fakeHome, '.zcode', 'v2');
+      const fakeKeychains = join(fakeHome, 'Library', 'Keychains');
+      mkdirSync(zcV2, { recursive: true });
+      mkdirSync(fakeKeychains, { recursive: true });
+      const credFile = join(zcV2, 'credentials.json');
+      writeFileSync(credFile, '{"oauth:bigmodel:access_token":"enc:v2:os:x"}\n', 'utf8');
+      writeFileSync(join(zcV2, 'provider_config.json'), '{"schemaVersion":1,"config":{}}\n', 'utf8');
+      writeFileSync(join(fakeKeychains, 'login.keychain-db'), 'stub', 'utf8');
+      const bundledPath = join(root, 'zcode-builtin.json');
+      writeFileSync(bundledPath, '{"config":{}}\n', 'utf8');
+
+      process.env.HOME = fakeHome;
+      process.env.AGY_ZCODE_DIR = join(fakeHome, '.zcode');
+
+      const runtimeDir = join(root, 'runtime');
+      const execCwd = join(root, 'cwd');
+      mkdirSync(execCwd, { recursive: true });
+      const install = {
+        installed: true,
+        mode: 'standalone',
+        binary: '/bin/echo',
+        entryScript: null,
+        appDir: null,
+        bundledBuiltinPath: bundledPath,
+        keyringUrl: null,
+      };
+
+      // Run twice on the same runtimeDir (simulating run + resume) to verify symlink idempotency
+      const prep1 = prepareZCodeRuntime({
+        install,
+        runtimeDir,
+        execCwd,
+        targetProvider: 'account:bigmodel-individual-coding-plan',
+        rawModelId: 'GLM-5.4',
+        authType: 'oauth',
+        prompt: 'hi',
+      });
+      const prep2 = prepareZCodeRuntime({
+        install,
+        runtimeDir,
+        execCwd,
+        targetProvider: 'account:bigmodel-individual-coding-plan',
+        rawModelId: 'GLM-5.4',
+        authType: 'oauth',
+        sessionId: 'sess_1',
+        prompt: 'again',
+      });
+
+      assert.equal(prep2.needsHostCredentials, true);
+      assert.ok(prep2.allowReadFiles.some((p) => p.endsWith('/credentials.json')));
+      assert.ok(prep2.extraPostRwSubpaths.some((p) => p.endsWith('/credentials.json.keyring.lock')));
+      assert.ok(!prep2.extraPostRwSubpaths.some((p) => p.endsWith('/credentials.json')));
+
+      const sb = buildSeatbeltProfile({
+        harness: 'zcode',
+        denyRoots: [fakeHome],
+        allowReadFiles: prep2.allowReadFiles,
+        allowReadSubpaths: prep2.allowReadSubpaths,
+        extraRwSubpaths: [runtimeDir],
+        extraPostRwSubpaths: prep2.extraPostRwSubpaths,
+        allowCwdWrite: false,
+        allowedLocalPorts: [],
+        allowRemoteNetwork: true,
+        execCwd,
+        runDir: runtimeDir,
+        piBinary: '/bin/echo',
+        sourceAgentDir: join(fakeHome, '.pi', 'agent'),
+      });
+      const denyIdx = sb.indexOf('(deny file-write*');
+      const postDenyIdx = sb.lastIndexOf('(deny file-write*');
+      const lockAllowIdx = sb.indexOf('credentials.json.keyring.lock');
+      assert.ok(denyIdx >= 0 && lockAllowIdx > postDenyIdx);
+      if (process.platform === 'darwin') {
+        assert.ok(prep1.allowReadSubpaths.some((p) => p.endsWith('/Library/Keychains')));
+        assert.ok(sb.includes('/Library"'));
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
     }
   });
 });
