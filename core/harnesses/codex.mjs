@@ -1149,12 +1149,16 @@ export function prepareCodexRuntime({
 
   for (const img of imageFiles) {
     args.push('-i', img);
+    if (existsSync(img)) {
+      allowReadFiles.push(safeRealpath(img));
+    }
   }
 
+  // Terminate options with `--` so clap's greedy `-i <FILE>...` never swallows positional prompt/sessionId
   if (isResume) {
-    args.push(sessionId, effectivePrompt);
+    args.push('--', sessionId, effectivePrompt);
   } else {
-    args.push(effectivePrompt);
+    args.push('--', effectivePrompt);
   }
 
   return {

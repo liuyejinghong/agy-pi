@@ -444,8 +444,14 @@ timeout_ms = 5000
       allowWeb: true,
       webMode: 'auto',
       systemPrompt: 'Follow worker rules.',
+      atFiles: ['/tmp/mock-shot.png'],
       prompt: 'Do task',
     });
+
+    const dashDashIdx = rt.args.indexOf('--');
+    assert.ok(dashDashIdx > 0, 'must separate options from positional prompt with --');
+    assert.equal(rt.args[dashDashIdx + 1], 'Do task');
+    assert.ok(rt.args.indexOf('-i') > 0 && rt.args.indexOf('-i') < dashDashIdx);
 
     const cfg = readFileSync(join(rt.codexHome, 'config.toml'), 'utf8');
     assert.match(cfg, /model_provider = "magpie"/);
