@@ -1,6 +1,6 @@
 # Agy Relay
 
-![Version](https://img.shields.io/badge/version-0.6.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.6.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
 
 Multi-harness (**Pi** + **OpenCode** + **ZCode**) model manager & Worker telemetry Sidecar panel, resumable containerized external Worker runtime, host-side localhost HTTP MCP bridge, clean-room read-only adversarial reviewer, and closed-book benchmark runner for **Google Antigravity** — with **zero external npm dependencies**.
 

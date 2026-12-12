@@ -3,15 +3,18 @@
   const LEGACY_STORAGE_KEY = 'agyPi.lang';
 
   const PRESET_ROLES = [
-    '方案审查',
-    '代码审查',
-    '长文本审查',
-    '外部 Worker',
-    '连通测试',
-    'Benchmark 评测',
+    '深度审查',
+    '快速执行',
+    '长上下文',
+    '高性价比',
   ];
 
   const ROLE_EN_MAP = {
+    '深度审查': 'Deep Review',
+    '快速执行': 'Fast Execution',
+    '长上下文': 'Long Context',
+    '高性价比': 'Cost-Effective',
+    // Legacy tag display compatibility
     '方案审查': 'Plan Review',
     '代码审查': 'Code Review',
     '长文本审查': 'Long-Context Review',

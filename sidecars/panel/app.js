@@ -6,7 +6,7 @@
   const i18n = () =>
     window.AgyRelayI18n ||
     window.AgyPiI18n || {
-      PRESET_ROLES: ['方案审查', '代码审查', '长文本审查', '外部 Worker', '连通测试', 'Benchmark 评测'],
+      PRESET_ROLES: ['深度审查', '快速执行', '长上下文', '高性价比'],
       getLang: () => 'zh',
       setLang: (l) => l,
       t: (k) => k,
