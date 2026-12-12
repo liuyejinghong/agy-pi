@@ -164,14 +164,40 @@
     return String(n);
   }
 
+  function formatTokenCount(tokens) {
+    if (tokens === null || tokens === undefined || tokens === '') return '—';
+    const n = Number(tokens);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n === 0) return '0';
+    if (n >= 1_000_000) {
+      const m = n / 1_000_000;
+      return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+    }
+    if (n >= 1000) return `${Math.round(n / 1000)}K`;
+    return String(Math.round(n));
+  }
+
   function isFreeCost(cost) {
     return Boolean(cost && Number(cost.input) === 0 && Number(cost.output) === 0);
+  }
+
+  function isModelSubscription(m) {
+    if (!m || typeof m !== 'object') return false;
+    const h = m.harness || 'pi';
+    const p = String(m.provider || '').toLowerCase();
+    if (h === 'zcode' && (p.startsWith('account:bigmodel-') || p.startsWith('account:zai-'))) {
+      return true;
+    }
+    if (h === 'codex' && p === 'openai' && m.authType === 'oauth') {
+      return true;
+    }
+    return false;
   }
 
   function formatCost(cost) {
     if (!cost || (cost.input == null && cost.output == null)) return '';
     if (isFreeCost(cost)) return t('free');
-    return `$${cost.input}/$${cost.output}`;
+    return t('pricePair', { in: cost.input, out: cost.output });
   }
 
   function formatClock(iso) {
@@ -185,6 +211,7 @@
     if (val === null || val === undefined || val === '') return t('costUnknown');
     const n = Number(val);
     if (!Number.isFinite(n)) return t('costUnknown');
+    if (n > 0 && n < 0.0001) return '<$0.0001';
     return `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`;
   }
 
@@ -256,11 +283,50 @@
     const n = Number(ms);
     if (!Number.isFinite(n) || n <= 0) return '—';
     if (n < 1000) return `${Math.round(n)}ms`;
-    const sec = n / 1000;
-    if (sec < 60) return `${sec.toFixed(1)}s`;
-    const min = Math.floor(sec / 60);
-    const rem = Math.round(sec % 60);
-    return `${min}m${rem}s`;
+    if (n < 60_000) return `${(n / 1000).toFixed(1)}s`;
+    const totalSec = Math.round(n / 1000);
+    const min = Math.floor(totalSec / 60);
+    const rem = totalSec % 60;
+    return rem === 0 ? `${min}m` : `${min}m${rem}s`;
+  }
+
+  function normalizeWorkerTitle(raw) {
+    if (typeof raw !== 'string') return '';
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^[-=*_]{3,}$/.test(l));
+    if (lines.length === 0) return '';
+    const heading = lines.find((l) => /^#{1,6}\s+/.test(l));
+    const line = (heading || lines[0])
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^>\s*/, '')
+      .replace(/^(?:[-*+]|\d+\.)\s+/, '')
+      .replace(/^\[[ xX]\]\s+/, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/(^|\s)\*([^*]+)\*(?=\s|$)/g, '$1$2')
+      .replace(/`+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return line;
+  }
+
+  function resolveDisplayStatus(job) {
+    if (!job || typeof job !== 'object') return 'unknown';
+    if (typeof job.displayStatus === 'string' && job.displayStatus) {
+      return job.displayStatus;
+    }
+    const s = String(job.effectiveStatus || job.status || 'unknown').toLowerCase();
+    if (s === 'idle') {
+      if (job.sessionMode === 'oneshot' || job.sessionExpired || !job.sessionExists) {
+        return 'completed';
+      }
+      return 'idle';
+    }
+    return s;
   }
 
   function formatRelativeTime(iso) {
@@ -304,7 +370,10 @@
     initialWorkersChecked: false,
     data: null,
     workers: [],
-    workerSummary: { total: 0, running: 0, idle: 0, failed: 0, closed: 0 },
+    workersLoaded: false,
+    workersError: null,
+    workersLastSyncAt: 0,
+    workerSummary: { total: 0, running: 0, idle: 0, completed: 0, stopped: 0, failed: 0, closed: 0 },
     workersEtag: null,
     workersStatTag: null,
     showClosed: false,
@@ -312,6 +381,9 @@
     selectedJobDetail: null,
     detailTab: 'events', // 'events' | 'diff' | 'info'
     usage: null,
+    usageCache: Object.create(null), // key `${days}:${kind}` -> { data, fetchedAt }
+    usageErrorByKey: Object.create(null), // key -> string | null
+    usageLoadingKey: null,
     usageDays: 7,
     usageKind: 'all', // 'all' | 'review' | 'execute' | 'bench' | 'ping'
     usageLoadedKey: null,
@@ -323,8 +395,10 @@
     testAllDone: 0,
     testAllTotal: 0,
     pingResults: Object.create(null),
+    tagDrafts: Object.create(null),
+    isComposingSearch: false,
     lastFetchAt: 0,
-    toast: null, // { text, tone: 'ok'|'err'|'neutral', undo?: { modelId, name }, at }
+    toast: null, // { text, tone: 'ok'|'err'|'neutral', undo?: { modelId, name, defaultReviewer, defaultWorker }, at }
     toastTimer: null,
     menuOpen: false,
     addModelsOpen: false,
@@ -405,7 +479,9 @@
         ${
           ui.toast.undo
             ? `<button type="button" class="toast-undo" data-action="toast-undo">${esc(t('undo'))}</button>`
-            : ''
+            : tone === 'err'
+              ? `<button type="button" class="toast-undo" data-action="toast-copy-err">${esc(t('copyError'))}</button>`
+              : ''
         }
         <button type="button" class="toast-close" data-action="toast-dismiss" aria-label="${esc(t('dismissAria'))}">×</button>
       </div>
@@ -639,6 +715,9 @@
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
       ui.workersPollErrors = 0;
+      ui.workersLoaded = true;
+      ui.workersError = null;
+      ui.workersLastSyncAt = Date.now();
       if (payload.unchanged) {
         if (payload.statTag) ui.workersStatTag = payload.statTag;
         if (payload.etag) ui.workersEtag = payload.etag;
@@ -646,7 +725,7 @@
       }
 
       const prevRunningIds = new Set(
-        ui.workers.filter((w) => w.effectiveStatus === 'running').map((w) => w.jobId)
+        ui.workers.filter((w) => resolveDisplayStatus(w) === 'running').map((w) => w.jobId)
       );
       const changed = !checkEtag || payload.etag !== ui.workersEtag;
       ui.workers = Array.isArray(payload.jobs) ? payload.jobs : [];
@@ -656,7 +735,7 @@
 
       // Auto-refresh Usage whenever any previously running worker transitions to finished
       const nextRunningIds = new Set(
-        ui.workers.filter((w) => w.effectiveStatus === 'running').map((w) => w.jobId)
+        ui.workers.filter((w) => resolveDisplayStatus(w) === 'running').map((w) => w.jobId)
       );
       let anyFinished = false;
       for (const id of prevRunningIds) {
@@ -665,7 +744,7 @@
           break;
         }
       }
-      if (anyFinished && (ui.activeTab === 'usage' || ui.usage)) {
+      if (anyFinished && (ui.activeTab === 'usage' || Object.keys(ui.usageCache).length > 0)) {
         loadUsage({ silent: true });
       }
 
@@ -673,7 +752,7 @@
       let autoSwitchedToWorkers = false;
       if (!ui.initialWorkersChecked) {
         ui.initialWorkersChecked = true;
-        if (!ui.hasSavedTab && ui.workers.some((w) => w.effectiveStatus === 'running')) {
+        if (!ui.hasSavedTab && ui.workers.some((w) => resolveDisplayStatus(w) === 'running')) {
           ui.activeTab = 'workers';
           autoSwitchedToWorkers = true;
         }
@@ -693,8 +772,12 @@
     } catch (err) {
       if (reqSeq !== ui.workersReqSeq) return;
       ui.workersPollErrors += 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      ui.workersError = msg;
+      if (ui.activeTab === 'workers' && (!ui.workersLoaded || ui.workersPollErrors >= 2 || !silent)) {
+        requestRender({ fromPoll: silent });
+      }
       if (!silent) {
-        const msg = err instanceof Error ? err.message : String(err);
         showToast(t('statusError', { error: msg }), 'err');
       }
     } finally {
@@ -734,6 +817,11 @@
     const requestedDays = ui.usageDays;
     const requestedKind = ui.usageKind || 'all';
     const reqKey = `${requestedDays}:${requestedKind}`;
+    ui.usageLoadingKey = reqKey;
+    ui.usageErrorByKey[reqKey] = null;
+    if (ui.activeTab === 'usage' && !ui.usageCache[reqKey]) {
+      requestRender({ fromPoll: false });
+    }
     try {
       const qs = new URLSearchParams({
         days: String(requestedDays),
@@ -748,16 +836,21 @@
       if (reqSeq !== ui.usageReqSeq || ui.usageDays !== requestedDays || ui.usageKind !== requestedKind) {
         return;
       }
+      ui.usageCache[reqKey] = { data: payload, fetchedAt: Date.now() };
+      ui.usageErrorByKey[reqKey] = null;
       ui.usage = payload;
       ui.usageLoadedKey = reqKey;
       ui.usageError = null;
+      if (ui.usageLoadingKey === reqKey) ui.usageLoadingKey = null;
       if (ui.activeTab === 'usage') {
         requestRender({ fromPoll: false });
       }
     } catch (err) {
       if (reqSeq !== ui.usageReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
+      ui.usageErrorByKey[reqKey] = msg;
       ui.usageError = msg;
+      if (ui.usageLoadingKey === reqKey) ui.usageLoadingKey = null;
       if (ui.activeTab === 'usage') {
         requestRender({ fromPoll: false });
       }
@@ -926,13 +1019,13 @@
     }
   }
 
-  // ---------- Header & Tabs Renderers ----------
-  function renderHeader(models) {
+  // ---------- Single-Row Sticky Topbar (Tabs + Health + Actions) ----------
+  function renderTopbar(models) {
     const appEl = document.getElementById('app');
     const version = appEl?.dataset?.version || '';
     const lang = i18n().getLang();
     const health = computeHealthInfo(models);
-    const { pi, oc, zc, cx, gw, online } = health;
+    const { pi, oc, zc, cx, gw, online, enabledModels, readyCount } = health;
 
     const piVal = pi.installed ? pi.version || t('online') : t('piMissing');
     const ocVal = oc.installed ? oc.version || t('online') : t('ocMissing');
@@ -941,21 +1034,26 @@
     const gwVal = online
       ? `${t('online')}${gw.latencyMs != null ? ` · ${gw.latencyMs}ms` : ''}`
       : t('offline');
+    const healthPillText =
+      enabledModels.length > 0
+        ? t('healthReadyPill', { ready: readyCount, total: enabledModels.length })
+        : '';
 
     return `
-      <header class="hdr">
-        <div class="hdr-brand">
-          ${RELAY_LOGO_SVG}
-          <h1 class="hdr-title">${esc(t('title'))}</h1>
+      <header class="topbar">
+        <h1 class="sr-only">${esc(t('title'))}</h1>
+        ${renderTabs()}
+        <div class="hdr-actions">
           <button
             type="button"
             class="hdr-health"
             data-action="open-health-menu"
             title="${esc(health.tip)}"
             aria-label="${esc(t('healthTitle'))}"
-          ><span class="dot ${health.dotClass}" aria-hidden="true"></span></button>
-        </div>
-        <div class="hdr-actions">
+          >
+            <span class="dot ${health.dotClass}" aria-hidden="true"></span>
+            ${healthPillText ? `<span class="hdr-health-text">${esc(healthPillText)}</span>` : ''}
+          </button>
           <button
             type="button"
             class="icon-btn ${ui.refreshing ? 'is-spinning' : ''}"
@@ -1095,17 +1193,43 @@
     };
 
     const disabledAttr = ui.mutating || (enabledModels.length === 0 && !defaultId) ? 'disabled' : '';
+    const revId = ui.data?.defaultReviewer || '';
+    const wrkId = ui.data?.defaultWorker || '';
+    const defaultsSplit = Boolean(revId && wrkId && revId !== wrkId);
+
+    const splitHtml = defaultsSplit
+      ? `
+        <div class="assign-split">
+          <span>${esc(
+            t('defaultSplitNotice', {
+              reviewer: displayModelById(revId),
+              worker: displayModelById(wrkId),
+            })
+          )}</span>
+          <button
+            type="button"
+            class="btn-inline-link"
+            data-action="unify-default"
+            data-id="${esc(defaultId)}"
+            ${ui.mutating ? 'disabled' : ''}
+          >${esc(t('unifyDefaultBtn'))}</button>
+        </div>
+      `
+      : '';
 
     return `
       <section class="assign" aria-label="${esc(t('assignTitle'))}">
-        <label class="assign-label" for="assign-default">${esc(t('assignDefault'))}</label>
-        <select
-          id="assign-default"
-          class="select"
-          data-action="assign-default"
-          data-focus-key="assign-default"
-          ${disabledAttr}
-        >${buildOptions(defaultId)}</select>
+        <div class="assign-row">
+          <label class="assign-label" for="assign-default">${esc(t('assignDefault'))}</label>
+          <select
+            id="assign-default"
+            class="select"
+            data-action="assign-default"
+            data-focus-key="assign-default"
+            ${disabledAttr}
+          >${buildOptions(defaultId)}</select>
+        </div>
+        ${splitHtml}
       </section>
     `;
   }
@@ -1141,40 +1265,13 @@
   }
 
   function renderExpandedModelPanel(m) {
-    const levels = Array.isArray(m.supportedLevels) ? m.supportedLevels : [];
-    const activeLevel = m.effectiveThinking || m.thinking || null;
     const roles = Array.isArray(m.roles) ? m.roles : [];
     const presets = i18n().PRESET_ROLES || [];
     const customRoles = roles.filter((r) => !presets.includes(r));
     const isTesting = ui.pingResults[m.id]?.status === 'testing';
-
-    const effortHtml =
-      levels.length > 0
-        ? `
-          <div class="kv panel-effort-row">
-            <span class="kv-label">${esc(t('effortLabel'))}</span>
-            <div class="effort-group" role="group" aria-label="${esc(displayName(m))} ${esc(t('effortLabel'))}">
-              ${levels
-                .map((lv) => {
-                  const active = activeLevel === lv;
-                  const label = lv === 'medium' ? 'med' : lv;
-                  return `
-                    <button
-                      type="button"
-                      class="effort-btn ${active ? 'is-active' : ''}"
-                      aria-pressed="${active ? 'true' : 'false'}"
-                      data-action="set-thinking-btn"
-                      data-id="${esc(m.id)}"
-                      data-level="${esc(lv)}"
-                      ${ui.mutating ? 'disabled' : ''}
-                    >${esc(label)}</button>
-                  `;
-                })
-                .join('')}
-            </div>
-          </div>
-        `
-        : '';
+    const costStr = formatCost(m.cost);
+    const hasPaidCost = Boolean(costStr && !isFreeCost(m.cost));
+    const draftVal = typeof ui.tagDrafts[m.id] === 'string' ? ui.tagDrafts[m.id] : '';
 
     const presetButtons = presets
       .map((preset) => {
@@ -1188,7 +1285,7 @@
             data-id="${esc(m.id)}"
             data-role="${esc(preset)}"
             ${ui.mutating ? 'disabled' : ''}
-          >${active ? '✓ ' : '+ '}${esc(i18n().formatRole(preset))}</button>
+          ><span class="role-preset-label">${active ? '✓ ' : '+ '}${esc(i18n().formatRole(preset))}</span></button>
         `;
       })
       .join('');
@@ -1203,9 +1300,10 @@
             data-action="remove-role"
             data-id="${esc(m.id)}"
             data-role="${esc(role)}"
+            title="${esc(display)}"
             aria-label="${esc(t('removeTagAria', { tag: display }))}"
             ${ui.mutating ? 'disabled' : ''}
-          >${esc(display)} ×</button>
+          ><span class="role-preset-label">${esc(display)}</span><span class="role-preset-x" aria-hidden="true">×</span></button>
         `;
       })
       .join('');
@@ -1236,7 +1334,11 @@
               ${ui.mutating ? 'disabled' : ''}
             >${esc(t('disableModel'))}</button>
           </div>
-          ${effortHtml}
+          ${
+            hasPaidCost
+              ? `<div class="kv"><span class="kv-label">${esc(t('colCost'))}</span><span class="kv-val tabular-nums">${esc(costStr)} · ${esc(t('priceUnitNote'))}</span></div>`
+              : ''
+          }
           <div class="kv">
             <span class="kv-label">${esc(t('tagsLabel'))}</span>
             <div class="role-editor">
@@ -1247,6 +1349,8 @@
                   class="role-input"
                   name="role"
                   maxlength="32"
+                  value="${esc(draftVal)}"
+                  data-role-draft-id="${esc(m.id)}"
                   data-focus-key="role-in:${esc(m.id)}"
                   placeholder="${esc(t('addTagPlaceholder'))}"
                   autocomplete="off"
@@ -1277,22 +1381,32 @@
     }
 
     const defaultId = ui.data?.defaultReviewer || ui.data?.defaultWorker || null;
+    const PING_TTL_MS = 15 * 60 * 1000;
 
     const cardsHtml = enabledModels
       .map((m) => {
         const isDefault = m.id === defaultId || Boolean(m.isDefault);
         const expanded = ui.expandedModelId === m.id;
-        const pingInfo = ui.pingResults[m.id];
+        const rawPingInfo = ui.pingResults[m.id];
+        const pingInfo =
+          rawPingInfo && (rawPingInfo.status === 'testing' || !rawPingInfo.at || Date.now() - rawPingInfo.at < PING_TTL_MS)
+            ? rawPingInfo
+            : null;
         const isTesting = pingInfo?.status === 'testing';
+        const recentPingFailed = pingInfo?.status === 'fail';
 
         const dotClass = isTesting
           ? 'dot-pulse'
-          : m.authHint
-            ? 'dot-warn'
-            : isModelReady(m)
-              ? 'dot-ok'
-              : 'dot-err';
-        const dotTitle = m.authHint || '';
+          : recentPingFailed
+            ? 'dot-err'
+            : m.authHint
+              ? 'dot-warn'
+              : isModelReady(m)
+                ? 'dot-ok'
+                : 'dot-err';
+        const dotTitle = recentPingFailed
+          ? t('pingDetailFail', { error: pingInfo.error || 'unknown error' })
+          : m.authHint || '';
 
         const levels = Array.isArray(m.supportedLevels) ? m.supportedLevels : [];
         const activeLevel = m.effectiveThinking || m.thinking || levels[0] || '';
@@ -1318,46 +1432,59 @@
             `
             : '';
 
+        const routeFull = formatRouteSubtitle(m);
         const ctxVal = formatContextK(m.contextWindow);
         const costStr = formatCost(m.cost);
         const free = Boolean(m.isFree) || isFreeCost(m.cost);
-        const displayCost = costStr || (free ? t('free') : '');
+        const sub = isModelSubscription(m);
 
-        const metaHtmlParts = [esc(providerLabel(m))];
-        const metaPlainParts = [providerLabel(m)];
-
-        if (ctxVal && ctxVal !== '—') {
-          metaHtmlParts.push(`<span class="tabular-nums">${esc(ctxVal)}</span>`);
-          metaPlainParts.push(`${t('ctxPrefix')} ${ctxVal}`);
+        let costHtml = '';
+        let costPlain = '';
+        if (costStr) {
+          costHtml = free
+            ? `<span class="meta-ok">${esc(costStr)}</span>`
+            : `<span class="tabular-nums" title="${esc(t('priceUnitNote'))}">${esc(costStr)}</span>`;
+          costPlain = costStr;
+        } else if (free) {
+          costHtml = `<span class="meta-ok">${esc(t('free'))}</span>`;
+          costPlain = t('free');
+        } else if (sub) {
+          costHtml = `<span>${esc(t('costPlan'))}</span>`;
+          costPlain = t('costPlan');
+        } else {
+          costHtml = `<span class="cost-muted">${esc(t('priceUnknown'))}</span>`;
+          costPlain = t('priceUnknown');
         }
-        if (displayCost) {
-          metaHtmlParts.push(
-            free
-              ? `<span class="meta-ok">${esc(displayCost)}</span>`
-              : `<span class="tabular-nums">${esc(displayCost)}</span>`
-          );
-          metaPlainParts.push(displayCost);
+
+        const leftMetaParts = [];
+        const leftPlainParts = [];
+        if (ctxVal && ctxVal !== '—') {
+          leftMetaParts.push(`<span class="tabular-nums">${esc(t('ctxPrefix'))} ${esc(ctxVal)}</span>`);
+          leftPlainParts.push(`${t('ctxPrefix')} ${ctxVal}`);
         }
         if (m.authHint) {
-          metaHtmlParts.push(`<span class="meta-warn">${esc(t('loginNeeded'))}</span>`);
-          metaPlainParts.push(m.authHint);
+          leftMetaParts.push(`<span class="meta-warn">${esc(t('loginNeeded'))}</span>`);
+          leftPlainParts.push(m.authHint);
         }
-
-        const pingMeta = formatPingMetaInfo(m.id);
+        const pingMeta = pingInfo ? formatPingMetaInfo(m.id) : null;
         if (pingMeta) {
-          metaHtmlParts.push(pingMeta.html);
-          metaPlainParts.push(pingMeta.plain);
+          leftMetaParts.push(pingMeta.html);
+          leftPlainParts.push(pingMeta.plain);
         }
 
         const roles = Array.isArray(m.roles) ? m.roles : [];
         let tagsRowHtml = '';
         if (roles.length > 0) {
-          const shown = roles.slice(0, 3);
+          const shown = roles.slice(0, 2);
           const overflow = roles.length - shown.length;
           tagsRowHtml = `
             <div class="mcard-tags">
               ${shown.map((r) => `<span class="role-chip">${esc(i18n().formatRole(r))}</span>`).join('')}
-              ${overflow > 0 ? `<span class="role-chip role-chip-more tabular-nums">+${overflow}</span>` : ''}
+              ${
+                overflow > 0
+                  ? `<button type="button" class="role-chip role-chip-more tabular-nums" data-action="open-tags" data-id="${esc(m.id)}" title="${esc(t('tagsLabel'))}">+${overflow}</button>`
+                  : ''
+              }
             </div>
           `;
         }
@@ -1400,7 +1527,11 @@
                 aria-label="${esc(expanded ? t('collapse') : t('expand'))}"
               >${CHEVRON_SVG}</button>
             </div>
-            <div class="mcard-meta" title="${esc(metaPlainParts.join(' · '))}">${metaHtmlParts.join(' · ')}</div>
+            <div class="mcard-route" title="${esc(routeFull)}">${esc(routeFull)}</div>
+            <div class="mcard-meta" title="${esc([...leftPlainParts, costPlain].filter(Boolean).join(' · '))}">
+              <span class="mcard-meta-left">${leftMetaParts.join(' · ')}</span>
+              <span class="mcard-meta-right">${costHtml}</span>
+            </div>
             ${tagsRowHtml}
             ${expanded ? renderExpandedModelPanel(m) : ''}
           </article>
@@ -1411,11 +1542,8 @@
     return `<div class="mcards">${cardsHtml}</div>`;
   }
 
-  function renderAddModelsDrawer(disabledModels, enabledCount) {
-    if (disabledModels.length === 0) return '';
-    const isOpen = ui.addModelsOpen || enabledCount === 0;
+  function renderAddModelsGroupsHtml(disabledModels) {
     const query = ui.modelSearch.trim().toLowerCase();
-
     const visiblePool = disabledModels.filter((m) => !isModelFoldedByDefault(m));
     const foldedCount = disabledModels.length - visiblePool.length;
     const activePool = ui.showAllMirrors ? disabledModels : visiblePool;
@@ -1427,7 +1555,7 @@
       if (ui.modelFilter === 'codex' && m.harness !== 'codex') return false;
       if (ui.modelFilter === 'free' && !(m.isFree || isFreeCost(m.cost))) return false;
       if (query) {
-        const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.channel || ''} ${providerLabel(m)} ${m.harness || ''}`.toLowerCase();
+        const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.channel || ''} ${formatRouteSubtitle(m)} ${m.harness || ''}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
@@ -1491,7 +1619,8 @@
                 return displayName(a).localeCompare(displayName(b));
               });
 
-              const groupLabel = providerLabel(g.models[0] || { harness: g.harness, provider: g.provider });
+              // Always label group by actual harness::provider key (never borrow first child's channel)
+              const groupLabel = providerKeyLabel(g.key);
               const groupOpen = autoExpandGroups || ui.openProviderGroups.has(g.key);
               const muteNext = g.providerHidden ? '0' : '1';
               const muteLabel = g.providerHidden ? t('unmuteProviderBtn') : t('muteProviderBtn');
@@ -1504,10 +1633,18 @@
                   const ctxVal = formatContextK(m.contextWindow);
                   const costStr = formatCost(m.cost);
                   const free = Boolean(m.isFree) || isFreeCost(m.cost);
-                  const displayCost = costStr || (free ? t('free') : '');
-                  const metaShort = [ctxVal !== '—' ? ctxVal : '', displayCost].filter(Boolean).join(' · ');
+                  const sub = isModelSubscription(m);
+                  const displayCost = costStr || (free ? t('free') : sub ? t('costPlan') : '');
+                  const subChannel =
+                    m.channel &&
+                    m.provider &&
+                    m.channel.toLowerCase() !== m.provider.toLowerCase()
+                      ? humanizeChannel(m.channel)
+                      : '';
+                  const metaShort = [subChannel, ctxVal !== '—' ? ctxVal : '', displayCost]
+                    .filter(Boolean)
+                    .join(' · ');
 
-                  // At most ONE muted suffix per spec §4.4.5
                   let suffixText = '';
                   let suffixTip = '';
                   if (m.isMirror) {
@@ -1610,6 +1747,14 @@
             })
             .join('');
 
+    return { groupsHtml, visibleCount: visiblePool.length, foldedCount };
+  }
+
+  function renderAddModelsDrawer(disabledModels, enabledCount) {
+    if (disabledModels.length === 0) return '';
+    const isOpen = ui.addModelsOpen || enabledCount === 0;
+    const { groupsHtml, visibleCount, foldedCount } = renderAddModelsGroupsHtml(disabledModels);
+
     const filters = [
       { id: 'all', label: t('filterAll') },
       { id: 'pi', label: t('filterPi') },
@@ -1657,7 +1802,7 @@
     return `
       <details class="drawer" id="add-models-details" ${isOpen ? 'open' : ''}>
         <summary class="drawer-summary">
-          <span>${esc(t('addModels', { count: visiblePool.length }))}</span>
+          <span>${esc(t('addModels', { count: visibleCount }))}</span>
           <span class="drawer-caret" aria-hidden="true">${CARET_RIGHT_SVG}</span>
         </summary>
         <div class="drawer-body">
@@ -1685,7 +1830,7 @@
               )
               .join('')}
           </div>
-          ${groupsHtml}
+          <div id="add-models-groups">${groupsHtml}</div>
           ${foldedCheckHtml}
           ${mutedStripHtml}
         </div>
@@ -1915,16 +2060,21 @@
           : tel.ttftMs != null
             ? `TTFT ${formatDuration(tel.ttftMs)}`
             : '—';
-      const totalTurns = tel.turns ?? tel.runTurns ?? 0;
+      const runTurnsVal = (job.runTelemetry?.turns ?? tel.runTurns ?? tel.turns) || 0;
+      const totalTurns = tel.turns ?? runTurnsVal;
+      const turnsDetailStr =
+        totalTurns !== runTurnsVal
+          ? `${t('runTurnsLabel', { n: runTurnsVal })} · ${t('totalTurnsLabel', { n: totalTurns })}`
+          : t('runTurnsLabel', { n: runTurnsVal });
 
       bodyHtml = `
         <dl class="info-kv">
           <dt>${esc(t('metricCtx'))}</dt><dd class="mono tabular-nums">${esc(formatContextK(tel.peakContextTokens))}</dd>
           <dt>${esc(t('metricCache'))}</dt><dd class="mono tabular-nums">${esc(formatPct(tel.cacheHitRate))}</dd>
           <dt>${esc(t('metricSpeed'))}</dt><dd class="mono tabular-nums">${esc(speedStr)}</dd>
-          <dt>${esc(t('metricTotalTurns'))}</dt><dd class="mono tabular-nums">${esc(totalTurns)}</dd>
+          <dt>${esc(t('metricTotalTurns'))}</dt><dd class="mono tabular-nums">${esc(turnsDetailStr)}</dd>
           <dt>${esc(t('metricJobId'))}</dt><dd class="mono">${esc(detail.jobId)}</dd>
-          <dt>${esc(t('metricHarness'))}</dt><dd>${esc(providerLabel({ harness: h, provider: prov }))}</dd>
+          <dt>${esc(t('metricHarness'))}</dt><dd>${esc(formatRouteSubtitle({ harness: h, provider: prov, channel: st.channel || meta.channel || job.channel }))}</dd>
           <dt>cwd</dt><dd class="mono truncate" title="${esc(meta.cwd || st.cwd || '')}">${esc(meta.cwd || st.cwd || '—')}</dd>
           <dt>preset</dt><dd class="mono">${esc(meta.preset || st.preset || job.preset || 'worker')}</dd>
           <dt>session</dt><dd class="mono tabular-nums">${detail.sessionExists ? `${Math.round(detail.sessionBytes / 1024)} KB` : 'expired'}</dd>
@@ -1935,30 +2085,68 @@
       `;
     }
 
+    const fullTitle = normalizeWorkerTitle(detail.title || job.title || job.jobId) || job.jobId;
+    const dTabs = [
+      { id: 'events', label: t('detailEvents') },
+      { id: 'diff', label: t('detailDiff') },
+      { id: 'info', label: t('detailInfo') },
+    ];
+    const safeId = safeDomId(job.jobId);
+
     return `
-      <div class="wcard-drawer">
+      <div class="wcard-drawer" id="wdrawer-${esc(safeId)}">
+        <div class="wdrawer-full-title">${esc(fullTitle)}</div>
         <div class="wdrawer-bar">
           <div class="wdrawer-tabs" role="tablist">
-            <button type="button" class="wdrawer-tab ${ui.detailTab === 'events' ? 'is-active' : ''}" aria-selected="${ui.detailTab === 'events' ? 'true' : 'false'}" data-action="detail-tab" data-dtab="events">${esc(t('detailEvents'))}</button>
-            <button type="button" class="wdrawer-tab ${ui.detailTab === 'diff' ? 'is-active' : ''}" aria-selected="${ui.detailTab === 'diff' ? 'true' : 'false'}" data-action="detail-tab" data-dtab="diff">${esc(t('detailDiff'))}</button>
-            <button type="button" class="wdrawer-tab ${ui.detailTab === 'info' ? 'is-active' : ''}" aria-selected="${ui.detailTab === 'info' ? 'true' : 'false'}" data-action="detail-tab" data-dtab="info">${esc(t('detailInfo'))}</button>
+            ${dTabs
+              .map((dt) => {
+                const active = ui.detailTab === dt.id;
+                return `
+                  <button
+                    type="button"
+                    role="tab"
+                    id="wtab-${esc(safeId)}-${dt.id}"
+                    class="wdrawer-tab ${active ? 'is-active' : ''}"
+                    aria-selected="${active ? 'true' : 'false'}"
+                    aria-controls="wpanel-${esc(safeId)}"
+                    tabindex="${active ? '0' : '-1'}"
+                    data-action="detail-tab"
+                    data-dtab="${dt.id}"
+                    data-focus-key="dtab:${dt.id}"
+                  >${esc(dt.label)}</button>
+                `;
+              })
+              .join('')}
           </div>
           ${actionBtnHtml ? `<div class="wdrawer-actions">${actionBtnHtml}</div>` : ''}
         </div>
-        <div class="wdrawer-body">${bodyHtml}</div>
+        <div class="wdrawer-body" id="wpanel-${esc(safeId)}" role="tabpanel" aria-labelledby="wtab-${esc(safeId)}-${esc(ui.detailTab)}">${bodyHtml}</div>
       </div>
     `;
   }
 
   function renderWorkersTab() {
-    const s = ui.workerSummary || {};
+    // Derive mutually exclusive counts directly from current displayed jobs using the exact same resolver as cards
+    const counts = { running: 0, idle: 0, completed: 0, stopped: 0, failed: 0, closed: 0 };
+    for (const j of ui.workers) {
+      const ds = resolveDisplayStatus(j);
+      if (ds === 'running') counts.running += 1;
+      else if (ds === 'idle') counts.idle += 1;
+      else if (ds === 'completed') counts.completed += 1;
+      else if (ds === 'stopped') counts.stopped += 1;
+      else if (ds === 'failed' || ds === 'orphaned') counts.failed += 1;
+      else if (ds === 'closed') counts.closed += 1;
+    }
+
     const bar = `
       <div class="wbar">
         <div class="wbar-counts tabular-nums">
-          <span class="wbar-count"><span class="dot dot-pulse" aria-hidden="true"></span>${esc(s.running || 0)} ${esc(t('runningLabel'))}</span>
-          <span class="wbar-count"><span class="dot dot-ok" aria-hidden="true"></span>${esc(s.idle || 0)} ${esc(t('idleLabel'))}</span>
-          ${s.stopped ? `<span class="wbar-count"><span class="dot dot-muted" aria-hidden="true"></span>${esc(s.stopped)} ${esc(t('stoppedLabel'))}</span>` : ''}
-          ${s.failed ? `<span class="wbar-count"><span class="dot dot-err" aria-hidden="true"></span>${esc(s.failed)} ${esc(t('failedLabel'))}</span>` : ''}
+          <span class="wbar-count"><span class="dot dot-pulse" aria-hidden="true"></span>${esc(counts.running)} ${esc(t('runningLabel'))}</span>
+          ${counts.idle ? `<span class="wbar-count"><span class="dot dot-ok" aria-hidden="true"></span>${esc(counts.idle)} ${esc(t('idleLabel'))}</span>` : ''}
+          ${counts.completed ? `<span class="wbar-count"><span class="dot dot-ok" aria-hidden="true"></span>${esc(counts.completed)} ${esc(t('completedLabel'))}</span>` : ''}
+          ${counts.stopped ? `<span class="wbar-count"><span class="dot dot-muted" aria-hidden="true"></span>${esc(counts.stopped)} ${esc(t('stoppedLabel'))}</span>` : ''}
+          ${counts.failed ? `<span class="wbar-count"><span class="dot dot-err" aria-hidden="true"></span>${esc(counts.failed)} ${esc(t('failedLabel'))}</span>` : ''}
+          ${ui.showClosed && counts.closed ? `<span class="wbar-count"><span class="dot dot-muted" aria-hidden="true"></span>${esc(counts.closed)} ${esc(t('closedLabel'))}</span>` : ''}
         </div>
         <label class="wbar-check">
           <input type="checkbox" data-action="toggle-show-closed" ${ui.showClosed ? 'checked' : ''} />
@@ -1967,10 +2155,34 @@
       </div>
     `;
 
+    const staleWorkerBanner =
+      ui.workersError && ui.workersLoaded
+        ? `
+          <div class="stale-banner">
+            <span>${esc(t('workersStaleBanner', { time: formatClock(ui.workersLastSyncAt) || '—' }))}</span>
+            <button type="button" class="btn-inline-link" data-action="retry-workers">${esc(t('retryBtn'))}</button>
+          </div>
+        `
+        : '';
+
+    if (!ui.workersLoaded) {
+      return `
+        <div id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" class="sec">
+          ${bar}
+          ${
+            ui.workersError
+              ? `<div class="stale-banner"><span>${esc(t('workersLoadFailed'))}</span><button type="button" class="btn-inline-link" data-action="retry-workers">${esc(t('retryBtn'))}</button></div>`
+              : `<div class="empty-card">${esc(t('loading'))}</div>`
+          }
+        </div>
+      `;
+    }
+
     if (ui.workers.length === 0) {
       return `
         <div id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" class="sec">
           ${bar}
+          ${staleWorkerBanner}
           <div class="empty-card">${formatInlineCode(t('emptyWorkers'))}</div>
         </div>
       `;
@@ -1981,10 +2193,9 @@
         const tel = job.telemetry || {};
         const runTel = job.runTelemetry || tel;
         const isSelected = ui.selectedJobId === job.jobId;
-        const isOneshot = job.sessionMode === 'oneshot' || (job.effectiveStatus === 'idle' && !job.sessionExists);
-        const statusKey =
-          job.effectiveStatus === 'idle' && isOneshot ? 'status_completed' : `status_${job.effectiveStatus}`;
-        const statusLabel = t(statusKey);
+        const displayStatus = resolveDisplayStatus(job);
+        const statusLabel = t(`status_${displayStatus}`);
+        const cleanTitle = normalizeWorkerTitle(job.title || job.jobId) || job.jobId;
         const modelLabel = job.model ? displayModelById(job.model) : '—';
         const routeSub = formatRouteSubtitle(job);
         const kindLabel = formatTaskKindLabel(job);
@@ -1992,53 +2203,39 @@
         const maxTurns = runTel.maxTurns ?? tel.maxTurns ?? null;
         const turnsText = maxTurns
           ? t('turnsMeta', { run: runTurns, max: maxTurns })
-          : `${runTurns} ${t('metricTurns')}`;
-
-        const metaHtmlParts = [
-          `<span class="wkind-tag">${esc(kindLabel)}</span>`,
-          esc(modelLabel),
-          esc(routeSub),
-          `<span class="tabular-nums">${esc(turnsText)}</span>`,
-        ];
-        const metaPlainParts = [kindLabel, modelLabel, routeSub, turnsText];
-
-        if (job.diffSummary?.filesChanged) {
-          const diffStr = `${t('filesMeta', { n: job.diffSummary.filesChanged })} +${job.diffSummary.insertions || 0} -${job.diffSummary.deletions || 0}`;
-          metaHtmlParts.push(`<span class="tabular-nums">${esc(diffStr)}</span>`);
-          metaPlainParts.push(diffStr);
-        }
+          : t('turnsCount', { n: runTurns });
 
         const runCostVal = runTel.costReported === false ? null : runTel.costUsd ?? tel.costUsd;
-        const isZcodeSub =
-          job.harness === 'zcode' &&
-          typeof job.provider === 'string' &&
-          (job.provider.startsWith('account:bigmodel-') || job.provider.startsWith('account:zai-'));
+        const isSub = isModelSubscription(job);
         const costStr = formatBillingCost({
           costUsd: runCostVal,
-          billingType: isZcodeSub ? 'subscription' : runCostVal != null ? 'metered' : 'unknown',
+          billingType: isSub ? 'subscription' : runCostVal != null ? 'metered' : 'unknown',
         });
-        metaHtmlParts.push(`<span class="tabular-nums">${esc(costStr)}</span>`);
-        metaPlainParts.push(costStr);
+        const isUnknownCost = costStr === t('costUnknown');
 
+        const metricParts = [`<span class="tabular-nums">${esc(turnsText)}</span>`];
+        metricParts.push(
+          `<span class="wcard-cost tabular-nums ${isUnknownCost ? 'cost-muted' : ''}">${esc(costStr)}</span>`
+        );
+        if (job.diffSummary?.filesChanged) {
+          const diffStr = `${t('filesMeta', { n: job.diffSummary.filesChanged })} +${job.diffSummary.insertions || 0} -${job.diffSummary.deletions || 0}`;
+          metricParts.push(`<span class="tabular-nums">${esc(diffStr)}</span>`);
+        }
         if (job.verification) {
           const vLabel = job.verification.ok ? `✓ ${t('verifyPass')}` : `✗ ${t('verifyFail')}`;
-          metaHtmlParts.push(
+          metricParts.push(
             `<span class="${job.verification.ok ? 'meta-ok' : 'meta-err'}">${esc(vLabel)}</span>`
           );
-          metaPlainParts.push(vLabel);
         }
 
-        if (job.effectiveStatus !== 'running') {
-          const rel = formatRelativeTime(job.updatedAt || job.finishedAt || job.startedAt);
-          if (rel) {
-            metaHtmlParts.push(`<span class="tabular-nums">${esc(rel)}</span>`);
-            metaPlainParts.push(rel);
-          }
-        }
+        const relAge =
+          displayStatus !== 'running'
+            ? formatRelativeTime(job.updatedAt || job.finishedAt || job.startedAt)
+            : '';
 
         const effectiveAlert =
           job.alert ||
-          (job.effectiveStatus === 'orphaned'
+          (displayStatus === 'orphaned'
             ? { level: 'err', message: t('orphanedHint') }
             : null);
 
@@ -2046,20 +2243,30 @@
           <article class="wcard" data-selected="${isSelected ? 'true' : 'false'}">
             <button
               type="button"
-              class="row-hit"
+              class="wcard-btn"
               data-action="select-worker"
               data-id="${esc(job.jobId)}"
               data-focus-key="wk:${esc(job.jobId)}"
               aria-expanded="${isSelected ? 'true' : 'false'}"
-              aria-label="${esc(job.title || job.jobId)}"
-            ></button>
-            <span class="wcard-dot dot ${statusDotClass(job.effectiveStatus)}" aria-hidden="true"></span>
-            <span class="wcard-title" title="${esc(job.title)}">${esc(job.title)}</span>
-            <span class="wcard-status ${workerStatusToneClass(job.effectiveStatus)}">
-              <span>${esc(statusLabel)}</span>
-              ${CHEVRON_SVG}
-            </span>
-            <div class="wcard-meta" title="${esc(metaPlainParts.join(' · '))}">${metaHtmlParts.join(' · ')}</div>
+              aria-controls="wdrawer-${esc(safeDomId(job.jobId))}"
+            >
+              <div class="wcard-head">
+                <span class="wcard-dot dot ${statusDotClass(displayStatus)}" aria-hidden="true"></span>
+                <span class="wcard-title">${esc(cleanTitle)}</span>
+                <span class="wcard-status ${workerStatusToneClass(displayStatus)}">
+                  <span>${esc(statusLabel)}</span>
+                  ${CHEVRON_SVG}
+                </span>
+              </div>
+              <div class="wcard-route-row">
+                <span class="wkind-tag">${esc(kindLabel)}</span>
+                <span class="wcard-route-text">${esc(modelLabel)} · ${esc(routeSub)}</span>
+              </div>
+              <div class="wcard-metrics-row">
+                <span class="wcard-metrics-left">${metricParts.join(' · ')}</span>
+                ${relAge ? `<span class="wcard-age tabular-nums">${esc(relAge)}</span>` : ''}
+              </div>
+            </button>
             ${
               effectiveAlert
                 ? `<div class="wcard-alert ${effectiveAlert.level === 'err' || effectiveAlert.level === 'error' ? 'is-err' : ''}">${esc(effectiveAlert.message || effectiveAlert.code)}</div>`
@@ -2074,6 +2281,7 @@
     return `
       <div id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" class="sec">
         ${bar}
+        ${staleWorkerBanner}
         <div class="wcards">${cards}</div>
       </div>
     `;
@@ -2081,9 +2289,25 @@
 
   // ---------- Tab 3: Usage ----------
   function renderUsageTab() {
-    const u = ui.usage;
-    const expectedKey = `${ui.usageDays}:${ui.usageKind}`;
-    const isStaleMismatch = Boolean(u && ui.usageLoadedKey && ui.usageLoadedKey !== expectedKey);
+    const reqKey = `${ui.usageDays}:${ui.usageKind}`;
+    const cached = ui.usageCache[reqKey] || null;
+    const keyError = ui.usageErrorByKey[reqKey] || null;
+    const isLoadingKey = ui.usageLoadingKey === reqKey;
+    const u = cached ? cached.data : null;
+
+    // Kind pill counts can come from the current days:all cache if current kind hasn't loaded yet
+    const allKeyCached = ui.usageCache[`${ui.usageDays}:all`]?.data || u;
+    const byKind = Array.isArray(allKeyCached?.byKind) ? allKeyCached.byKind : [];
+    const kindCountMap = new Map(byKind.map((k) => [k.kind, k.runs || 0]));
+    const allCount = byKind.reduce((acc, k) => acc + (k.runs || 0), 0);
+    const hasCounts = byKind.length > 0;
+    const kindTabs = [
+      { id: 'all', label: t('kindAll'), count: allCount },
+      { id: 'review', label: t('kindReview'), count: kindCountMap.get('review') || 0 },
+      { id: 'execute', label: t('kindExecute'), count: kindCountMap.get('execute') || 0 },
+      { id: 'bench', label: t('kindBench'), count: kindCountMap.get('bench') || 0 },
+      { id: 'ping', label: t('kindPing'), count: kindCountMap.get('ping') || 0 },
+    ];
 
     const head = `
       <div class="usage-head">
@@ -2107,11 +2331,29 @@
       </div>
     `;
 
+    const kindBar = `
+      <div class="ukind-bar" role="group" aria-label="${esc(t('usageTitle'))}">
+        ${kindTabs
+          .map((kt) => {
+            const active = ui.usageKind === kt.id;
+            const suffix = hasCounts ? ` ${kt.count}` : '';
+            return `<button type="button" class="ukind-pill ${active ? 'is-active' : ''}" aria-pressed="${active ? 'true' : 'false'}" data-action="usage-kind" data-kind="${esc(kt.id)}">${esc(kt.label)}${esc(suffix)}</button>`;
+          })
+          .join('')}
+      </div>
+    `;
+
+    // Strictly never render another filter's data when current key has no cached snapshot
     if (!u) {
       return `
         <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
           ${head}
-          ${ui.usageError ? `<div class="usage-stale">${esc(t('usageLoadFailed'))}</div>` : `<div class="empty-card">${esc(t('loading'))}</div>`}
+          ${kindBar}
+          ${
+            keyError && !isLoadingKey
+              ? `<div class="stale-banner"><span>${esc(t('usageLoadFailedStrict'))}</span><button type="button" class="btn-inline-link" data-action="retry-usage">${esc(t('retryBtn'))}</button></div>`
+              : `<div class="empty-card">${esc(t('loading'))}</div>`
+          }
         </div>
       `;
     }
@@ -2127,42 +2369,34 @@
     const kpis = `
       <div class="kpis tabular-nums">
         <div class="kpi"><div class="kpi-label">${esc(t('usageRuns'))}</div><div class="kpi-val">${esc(totals.runs || 0)}</div></div>
-        <div class="kpi">
-          <div class="kpi-label">${esc(t('usageCost'))}</div>
-          <div class="kpi-val">${esc(costDisplay)}</div>
-          ${totals.hasIncompleteCost ? `<div class="kpi-sub" title="${esc(t('costIncompleteHint'))}">${esc(t('costIncompleteHint'))}</div>` : ''}
-        </div>
+        <div class="kpi"><div class="kpi-label">${esc(t('usageCost'))}</div><div class="kpi-val">${esc(costDisplay)}</div></div>
         <div class="kpi"><div class="kpi-label">${esc(t('usageCache'))}</div><div class="kpi-val">${esc(formatPct(totals.cacheHitRate))}</div></div>
-        <div class="kpi"><div class="kpi-label">${esc(t('usageOutput'))}</div><div class="kpi-val">${esc(formatContextK(totals.outputTokens))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t('usageOutput'))}</div><div class="kpi-val">${esc(formatTokenCount(totals.outputTokens ?? 0))}</div></div>
       </div>
     `;
 
-    const byKind = Array.isArray(u.byKind) ? u.byKind : [];
-    const kindCountMap = new Map(byKind.map((k) => [k.kind, k.runs || 0]));
-    const allCount = byKind.reduce((acc, k) => acc + (k.runs || 0), 0);
-    const kindTabs = [
-      { id: 'all', label: t('kindAll'), count: allCount },
-      { id: 'review', label: t('kindReview'), count: kindCountMap.get('review') || 0 },
-      { id: 'execute', label: t('kindExecute'), count: kindCountMap.get('execute') || 0 },
-      { id: 'bench', label: t('kindBench'), count: kindCountMap.get('bench') || 0 },
-      { id: 'ping', label: t('kindPing'), count: kindCountMap.get('ping') || 0 },
-    ];
-
-    const kindBar = `
-      <div class="ukind-bar" role="group" aria-label="${esc(t('usageTitle'))}">
-        ${kindTabs
-          .map((kt) => {
-            const active = ui.usageKind === kt.id;
-            return `<button type="button" class="ukind-pill ${active ? 'is-active' : ''}" aria-pressed="${active ? 'true' : 'false'}" data-action="usage-kind" data-kind="${esc(kt.id)}">${esc(kt.label)} ${esc(kt.count)}</button>`;
-          })
-          .join('')}
-      </div>
-    `;
-
-    const staleBanner =
-      ui.usageError || isStaleMismatch
-        ? `<div class="usage-stale">${esc(ui.usageError ? t('usageLoadFailed') : t('loading'))}</div>`
+    const coverageText =
+      (totals.runs || 0) > 0
+        ? totals.hasIncompleteCost
+          ? t('costCoverageLine', {
+              known: totals.costKnownRuns || 0,
+              sub: totals.subscriptionRuns || 0,
+              unknown: totals.costUnknownRuns || 0,
+            })
+          : t('costCoverageKnownOnly', { known: totals.costKnownRuns || totals.runs || 0 })
         : '';
+    const coverageHtml = coverageText
+      ? `<div class="usage-coverage">${esc(coverageText)}</div>`
+      : '';
+
+    const staleBanner = keyError
+      ? `
+        <div class="stale-banner">
+          <span>${esc(t('usageStaleSync', { time: formatClock(cached.fetchedAt) || '—' }))}</span>
+          <button type="button" class="btn-inline-link" data-action="retry-usage">${esc(t('retryBtn'))}</button>
+        </div>
+      `
+      : '';
 
     const rows = Array.isArray(u.byModel) ? u.byModel : [];
     const recent = Array.isArray(u.recentRuns) ? u.recentRuns : [];
@@ -2171,9 +2405,10 @@
       return `
         <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
           ${head}
+          ${kindBar}
           ${staleBanner}
           ${kpis}
-          ${kindBar}
+          ${coverageHtml}
           <div class="empty-card">${esc(ui.usageKind === 'all' ? t('usageEmpty') : t('usageRecentEmpty'))}</div>
         </div>
       `;
@@ -2184,6 +2419,8 @@
         const label = displayModelById(r.model);
         const routeSub = formatRouteSubtitle(r);
         const costStr = formatBillingCost(r);
+        const isUnknown = costStr === t('costUnknown');
+        const costTitle = r.hasIncompleteCost ? t('costIncompleteHint') : r.costUsd != null ? `$${Number(r.costUsd).toFixed(6)}` : '';
         return `
           <tr>
             <td title="${esc(r.model)}">
@@ -2194,8 +2431,8 @@
             </td>
             <td>${esc(r.runs)}</td>
             <td>${esc(formatPct(r.cacheHitRate))}</td>
-            <td>${esc(formatContextK(r.outputTokens))}</td>
-            <td title="${r.hasIncompleteCost ? esc(t('costIncompleteHint')) : ''}">${esc(costStr)}</td>
+            <td>${esc(formatTokenCount(r.outputTokens ?? 0))}</td>
+            <td class="${isUnknown ? 'cost-muted' : ''}" title="${esc(costTitle)}">${esc(costStr)}</td>
           </tr>
         `;
       })
@@ -2206,12 +2443,14 @@
         const label = displayModelById(r.model);
         const routeSub = formatRouteSubtitle(r);
         const costStr = formatBillingCost(r);
-        const meta = `${r.runs} ${t('runsUnit')} · ${t('colCache')} ${formatPct(r.cacheHitRate)} · ${t('colOut')} ${formatContextK(r.outputTokens)}`;
+        const isUnknown = costStr === t('costUnknown');
+        const costTitle = r.hasIncompleteCost ? t('costIncompleteHint') : r.costUsd != null ? `$${Number(r.costUsd).toFixed(6)}` : '';
+        const meta = `${r.runs} ${t('runsUnit')} · ${t('colCache')} ${formatPct(r.cacheHitRate)} · ${t('outTokensFmt', { n: formatTokenCount(r.outputTokens ?? 0) })}`;
         return `
           <div class="ulist-row">
             <div class="ulist-top">
               <span class="ulist-name" title="${esc(r.model)}">${esc(label)}</span>
-              <span class="ulist-cost tabular-nums">${esc(costStr)}</span>
+              <span class="ulist-cost tabular-nums ${isUnknown ? 'cost-muted' : ''}" title="${esc(costTitle)}">${esc(costStr)}</span>
             </div>
             <div class="umodel-sub">${esc(routeSub)}</div>
             <div class="ulist-meta tabular-nums">${esc(meta)}</div>
@@ -2233,23 +2472,24 @@
                   const modelStr = displayModelById(run.model);
                   const routeStr = formatRouteSubtitle(run);
                   const costStr = formatBillingCost(run);
+                  const isUnknown = costStr === t('costUnknown');
                   const durStr = formatDuration(run.durationMs);
                   const stKey = `runStatus_${run.status || 'unknown'}`;
                   const showErrStatus =
                     run.status && run.status !== 'success' && run.status !== 'unknown';
                   const subParts = [routeStr];
                   if (durStr !== '—') subParts.push(durStr);
-                  if (run.outputTokens > 0) subParts.push(`${formatContextK(run.outputTokens)} out`);
-                  if (showErrStatus) subParts.push(t(stKey));
+                  subParts.push(t('outTokensFmt', { n: formatTokenCount(run.outputTokens ?? 0) }));
                   return `
                     <div class="urecent-row">
                       <div class="urecent-top">
                         <span class="urecent-time" title="${esc(run.ts)}">${esc(timeStr)}</span>
                         <span class="wkind-tag">${esc(kindStr)}</span>
                         <span class="urecent-model" title="${esc(run.model)}">${esc(modelStr)}</span>
-                        <span class="urecent-cost">${esc(costStr)}</span>
+                        ${showErrStatus ? `<span class="urecent-badge-err">${esc(t(stKey))}</span>` : ''}
+                        <span class="urecent-cost ${isUnknown ? 'cost-muted' : ''}">${esc(costStr)}</span>
                       </div>
-                      <div class="urecent-sub ${showErrStatus ? 'meta-err' : ''}">${esc(subParts.join(' · '))}</div>
+                      <div class="urecent-sub">${esc(subParts.join(' · '))}</div>
                     </div>
                   `;
                 })
@@ -2262,9 +2502,10 @@
     return `
       <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
         ${head}
+        ${kindBar}
         ${staleBanner}
         ${kpis}
-        ${kindBar}
+        ${coverageHtml}
         <div class="usage-subhead">${esc(t('usageByModel'))}</div>
         <div class="utable-wrap">
           <table class="utable tabular-nums">
@@ -2293,6 +2534,28 @@
     `;
   }
 
+  function bindProviderGroupToggles(scopeEl) {
+    if (!scopeEl) return;
+    scopeEl.querySelectorAll('details[data-provider-group]').forEach((groupEl) => {
+      groupEl.addEventListener('toggle', () => {
+        const key = groupEl.getAttribute('data-provider-group');
+        if (!key) return;
+        if (groupEl.open) ui.openProviderGroups.add(key);
+        else ui.openProviderGroups.delete(key);
+      });
+    });
+  }
+
+  function patchAddModelsGroupsInPlace() {
+    const host = document.getElementById('add-models-groups');
+    if (!host) return false;
+    const disabledModels = getModels().filter((m) => !m.enabled);
+    const { groupsHtml } = renderAddModelsGroupsHtml(disabledModels);
+    host.innerHTML = groupsHtml;
+    bindProviderGroupToggles(host);
+    return true;
+  }
+
   // ---------- Main Render ----------
   function renderInternal() {
     const root = document.getElementById('app');
@@ -2309,9 +2572,8 @@
     }
 
     root.innerHTML = `
-      ${renderHeader(models)}
-      ${renderTabs()}
-      ${tabContent}
+      ${renderTopbar(models)}
+      <main class="panel-body">${tabContent}</main>
     `;
 
     const menuEl = document.getElementById('hdr-menu');
@@ -2335,14 +2597,7 @@
       });
     }
 
-    root.querySelectorAll('details[data-provider-group]').forEach((groupEl) => {
-      groupEl.addEventListener('toggle', () => {
-        const key = groupEl.getAttribute('data-provider-group');
-        if (!key) return;
-        if (groupEl.open) ui.openProviderGroups.add(key);
-        else ui.openProviderGroups.delete(key);
-      });
-    });
+    bindProviderGroupToggles(root);
   }
 
   function renderPreservingFocus() {
@@ -2361,7 +2616,26 @@
       }
     }
 
+    // Preserve scroll positions of open worker drawers/lists across background refreshes
+    const savedScrolls = new Map();
+    if (root) {
+      root.querySelectorAll('.event-list, .diff-files, .diff-pre').forEach((el, idx) => {
+        if (el.scrollTop > 0) {
+          savedScrolls.set(`${el.className}:${idx}`, el.scrollTop);
+        }
+      });
+    }
+
     renderInternal();
+
+    if (root && savedScrolls.size > 0) {
+      root.querySelectorAll('.event-list, .diff-files, .diff-pre').forEach((el, idx) => {
+        const prevTop = savedScrolls.get(`${el.className}:${idx}`);
+        if (typeof prevTop === 'number') {
+          el.scrollTop = prevTop;
+        }
+      });
+    }
 
     if (focusKey && root) {
       const target = Array.from(root.querySelectorAll('[data-focus-key]')).find(
@@ -2406,36 +2680,39 @@
     if (nextTab === 'usage') loadUsage({ silent: true });
   }
 
-  async function copyModelId(modelId) {
+  async function copyText(text, fallbackSelectEl = null) {
     let copied = false;
     try {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(modelId);
+        await navigator.clipboard.writeText(text);
         copied = true;
       }
     } catch {
       copied = false;
     }
 
-    if (!copied) {
-      const idEl = Array.from(document.querySelectorAll('[data-model-id-text]')).find(
-        (el) => el.getAttribute('data-model-id-text') === modelId
-      );
-      if (idEl && window.getSelection) {
-        const range = document.createRange();
-        range.selectNodeContents(idEl);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-        try {
-          copied = Boolean(document.execCommand && document.execCommand('copy'));
-        } catch {
-          copied = false;
-        }
+    if (!copied && fallbackSelectEl && window.getSelection) {
+      const range = document.createRange();
+      range.selectNodeContents(fallbackSelectEl);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      try {
+        copied = Boolean(document.execCommand && document.execCommand('copy'));
+      } catch {
+        copied = false;
       }
     }
 
-    showToast(t('copied'), 'ok');
+    return copied;
+  }
+
+  async function copyModelId(modelId) {
+    const idEl = Array.from(document.querySelectorAll('[data-model-id-text]')).find(
+      (el) => el.getAttribute('data-model-id-text') === modelId
+    );
+    const copied = await copyText(modelId, idEl || null);
+    showToast(copied ? t('copied') : t('copyFailed'), copied ? 'ok' : 'err');
   }
 
   // ---------- Event Delegation ----------
@@ -2489,11 +2766,57 @@
       clearToast();
       if (undo?.modelId) {
         mutateProfile(
-          { action: 'setEnabled', modelId: undo.modelId, enabled: true },
-          t('statusSavedEnabled', { name: undo.name || displayModelById(undo.modelId) }),
+          {
+            action: 'restoreProfileSnapshot',
+            modelId: undo.modelId,
+            enabled: true,
+            defaultReviewer: undo.defaultReviewer || null,
+            defaultWorker: undo.defaultWorker || null,
+          },
+          t('statusRestoredSnapshot', { name: undo.name || displayModelById(undo.modelId) }),
           { tone: 'ok' }
         );
       }
+      return;
+    }
+
+    if (action === 'toast-copy-err') {
+      const errText = ui.toast?.text || '';
+      if (errText) {
+        copyText(errText).then((ok) => {
+          showToast(ok ? t('copied') : t('copyFailed'), ok ? 'ok' : 'err');
+        });
+      }
+      return;
+    }
+
+    if (action === 'unify-default' && id) {
+      mutateProfile(
+        { action: 'setUnifiedDefault', modelId: id },
+        t('statusSavedUnifiedDefault', { name: displayModelById(id) }),
+        { tone: 'ok' }
+      );
+      return;
+    }
+
+    if (action === 'open-tags' && id) {
+      e.stopPropagation();
+      ui.expandedModelId = id;
+      renderPreservingFocus();
+      const input = Array.from(document.querySelectorAll('input[data-role-draft-id]')).find(
+        (el) => el.getAttribute('data-role-draft-id') === id
+      );
+      input?.focus();
+      return;
+    }
+
+    if (action === 'retry-workers') {
+      loadWorkers({ silent: false, checkEtag: false });
+      return;
+    }
+
+    if (action === 'retry-usage') {
+      loadUsage({ silent: false });
       return;
     }
 
@@ -2531,13 +2854,23 @@
     if (action === 'disable-model' && id) {
       e.stopPropagation();
       const name = displayModelById(id);
+      const prevDefaultReviewer = ui.data?.defaultReviewer || null;
+      const prevDefaultWorker = ui.data?.defaultWorker || null;
       if (ui.expandedModelId === id) {
         ui.expandedModelId = null;
       }
       mutateProfile(
         { action: 'setEnabled', modelId: id, enabled: false },
         t('statusSavedDisabled', { name }),
-        { tone: 'neutral', undo: { modelId: id, name } }
+        {
+          tone: 'neutral',
+          undo: {
+            modelId: id,
+            name,
+            defaultReviewer: prevDefaultReviewer,
+            defaultWorker: prevDefaultWorker,
+          },
+        }
       );
       return;
     }
@@ -2773,30 +3106,90 @@
       }
       if (ui.expandedModelId) {
         e.preventDefault();
+        const prevModelId = ui.expandedModelId;
         ui.expandedModelId = null;
         renderPreservingFocus();
+        const expBtn = Array.from(document.querySelectorAll('[data-focus-key]')).find(
+          (el) => el.dataset.focusKey === `exp:${prevModelId}`
+        );
+        expBtn?.focus();
+        return;
+      }
+      if (ui.activeTab === 'workers' && ui.selectedJobId) {
+        e.preventDefault();
+        const prevJobId = ui.selectedJobId;
+        ui.selectedJobId = null;
+        ui.selectedJobDetail = null;
+        renderPreservingFocus();
+        const wkBtn = Array.from(document.querySelectorAll('[data-focus-key]')).find(
+          (el) => el.dataset.focusKey === `wk:${prevJobId}`
+        );
+        wkBtn?.focus();
       }
       return;
     }
 
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       const tabBtn = e.target.closest?.('.tab[role="tab"]');
-      if (!tabBtn) return;
-      e.preventDefault();
-      const idx = TAB_ORDER.indexOf(ui.activeTab);
-      if (idx < 0) return;
-      const delta = e.key === 'ArrowRight' ? 1 : -1;
-      const nextTab = TAB_ORDER[(idx + delta + TAB_ORDER.length) % TAB_ORDER.length];
-      switchTab(nextTab, { focusTab: true });
+      if (tabBtn) {
+        e.preventDefault();
+        const idx = TAB_ORDER.indexOf(ui.activeTab);
+        if (idx < 0) return;
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        const nextTab = TAB_ORDER[(idx + delta + TAB_ORDER.length) % TAB_ORDER.length];
+        switchTab(nextTab, { focusTab: true });
+        return;
+      }
+      const dtabBtn = e.target.closest?.('.wdrawer-tab[role="tab"]');
+      if (dtabBtn) {
+        e.preventDefault();
+        const order = ['events', 'diff', 'info'];
+        const curIdx = order.indexOf(ui.detailTab);
+        if (curIdx < 0) return;
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        const nextDtab = order[(curIdx + delta + order.length) % order.length];
+        ui.detailTab = nextDtab;
+        renderPreservingFocus();
+        const nextEl = Array.from(document.querySelectorAll('[data-focus-key]')).find(
+          (el) => el.dataset.focusKey === `dtab:${nextDtab}`
+        );
+        nextEl?.focus();
+      }
+    }
+  });
+
+  document.addEventListener('compositionstart', (e) => {
+    if (e.target && e.target.id === 'model-search-input') {
+      ui.isComposingSearch = true;
+    }
+  });
+
+  document.addEventListener('compositionend', (e) => {
+    if (e.target && e.target.id === 'model-search-input') {
+      ui.isComposingSearch = false;
+      ui.modelSearch = e.target.value || '';
+      ui.addModelsOpen = true;
+      if (!patchAddModelsGroupsInPlace()) {
+        renderPreservingFocus();
+      }
     }
   });
 
   document.addEventListener('input', (e) => {
+    const roleEl = e.target.closest?.('input[data-role-draft-id]');
+    if (roleEl) {
+      const mid = roleEl.getAttribute('data-role-draft-id');
+      if (mid) ui.tagDrafts[mid] = roleEl.value || '';
+      return;
+    }
     const el = e.target.closest('#model-search-input');
     if (!el) return;
     ui.modelSearch = el.value || '';
     ui.addModelsOpen = true;
-    renderPreservingFocus();
+    if (ui.isComposingSearch || e.isComposing) return;
+    if (!patchAddModelsGroupsInPlace()) {
+      renderPreservingFocus();
+    }
   });
 
   document.addEventListener('submit', (e) => {
@@ -2811,6 +3204,7 @@
     const cur = Array.isArray(m.roles) ? m.roles : [];
     const nextRoles = cur.includes(raw) ? cur : [...cur, raw];
     if (input) input.value = '';
+    delete ui.tagDrafts[id];
     mutateProfile(
       { action: 'setRoles', modelId: id, roles: nextRoles },
       t('statusSavedRoles', { name: displayName(m) })

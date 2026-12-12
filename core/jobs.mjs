@@ -1287,6 +1287,58 @@ function getDirSizeBytes(dirPath) {
   return total;
 }
 
+export function normalizeWorkerTitle(raw, maxLen = 120) {
+  if (typeof raw !== 'string') return '';
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^[-=*_]{3,}$/.test(l));
+  if (lines.length === 0) return '';
+  const headingLine = lines.find((l) => /^#{1,6}\s+/.test(l));
+  let line = headingLine || lines[0];
+  // Strip leading markdown structural prefixes (#, >, list markers, checkboxes)
+  line = line
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>\s*/, '')
+    .replace(/^(?:[-*+]|\d+\.)\s+/, '')
+    .replace(/^\[[ xX]\]\s+/, '');
+  // Convert markdown links [label](url) -> label, unwrap paired inline code & emphasis
+  line = line
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|\s)\*([^*]+)\*(?=\s|$)/g, '$1$2')
+    .replace(/`+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!line) return '';
+  const safeMax = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 120;
+  return line.length > safeMax ? `${line.slice(0, safeMax - 1).trimEnd()}…` : line;
+}
+
+export function resolveDisplayStatus({
+  effectiveStatus = 'unknown',
+  sessionMode = 'resumable',
+  sessionExists = false,
+  sessionExpired = false,
+} = {}) {
+  const s = String(effectiveStatus || 'unknown').toLowerCase();
+  if (s === 'running') return 'running';
+  if (s === 'orphaned') return 'orphaned';
+  if (s === 'failed') return 'failed';
+  if (s === 'stopped') return 'stopped';
+  if (s === 'closed') return 'closed';
+  if (s === 'completed') return 'completed';
+  if (s === 'idle') {
+    if (sessionMode === 'oneshot' || sessionExpired || !sessionExists) {
+      return 'completed';
+    }
+    return 'idle';
+  }
+  return 'unknown';
+}
+
 function computeEffectiveStatus(state, lockData) {
   if (!state || typeof state !== 'object') return 'unknown';
   if (state.status === 'running') {
@@ -1392,10 +1444,19 @@ export function listJobs({
     const rawMode = state.rawMode || meta.rawMode || (sessionMode === 'oneshot' ? 'review' : 'worker');
     const taskKind =
       state.taskKind || meta.taskKind || mapRawModeToTaskKind(rawMode, state);
+    const displayStatus = resolveDisplayStatus({
+      effectiveStatus,
+      sessionMode,
+      sessionExists,
+      sessionExpired: Boolean(state.sessionExpired),
+    });
+    const rawTitle = state.title || meta.title || jobId;
+    const cleanTitle = normalizeWorkerTitle(rawTitle, 140) || jobId;
 
     jobs.push({
       jobId,
-      title: state.title || meta.title || jobId,
+      title: cleanTitle,
+      rawTitle,
       taskKind,
       rawMode,
       sessionMode,
@@ -1409,6 +1470,7 @@ export function listJobs({
       cwd: state.cwd || meta.cwd || null,
       status: state.status,
       effectiveStatus,
+      displayStatus,
       runSeq: state.runSeq || 1,
       startedAt: state.startedAt || meta.createdAt || null,
       updatedAt: state.updatedAt || state.startedAt || null,
@@ -1428,20 +1490,20 @@ export function listJobs({
   }
 
   jobs.sort((a, b) => {
-    const aRunning = a.effectiveStatus === 'running' ? 0 : 1;
-    const bRunning = b.effectiveStatus === 'running' ? 0 : 1;
+    const aRunning = a.displayStatus === 'running' ? 0 : 1;
+    const bRunning = b.displayStatus === 'running' ? 0 : 1;
     if (aRunning !== bRunning) return aRunning - bRunning;
     return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
   });
 
   const summary = {
     total: jobs.length,
-    running: jobs.filter((j) => j.effectiveStatus === 'running').length,
-    idle: jobs.filter((j) => j.effectiveStatus === 'idle' || j.effectiveStatus === 'completed').length,
-    completed: jobs.filter((j) => j.effectiveStatus === 'completed').length,
-    stopped: jobs.filter((j) => j.effectiveStatus === 'stopped').length,
-    failed: jobs.filter((j) => j.effectiveStatus === 'failed' || j.effectiveStatus === 'orphaned').length,
-    closed: jobs.filter((j) => j.effectiveStatus === 'closed').length,
+    running: jobs.filter((j) => j.displayStatus === 'running').length,
+    idle: jobs.filter((j) => j.displayStatus === 'idle').length,
+    completed: jobs.filter((j) => j.displayStatus === 'completed').length,
+    stopped: jobs.filter((j) => j.displayStatus === 'stopped').length,
+    failed: jobs.filter((j) => j.displayStatus === 'failed' || j.displayStatus === 'orphaned').length,
+    closed: jobs.filter((j) => j.displayStatus === 'closed').length,
   };
 
   const etag = createHash('sha1').update(sigParts.sort().join('|')).digest('hex').slice(0, 16);
@@ -1513,6 +1575,14 @@ export function readJobDetail(jobId, { tailEvents = 40 } = {}) {
       : rawDiff;
 
   const { sessionExists, sessionBytes } = inspectJobSession(jobDir, meta, state);
+  const sessionMode = state.sessionMode || meta.sessionMode || 'resumable';
+  const displayStatus = resolveDisplayStatus({
+    effectiveStatus,
+    sessionMode,
+    sessionExists,
+    sessionExpired: Boolean(state.sessionExpired),
+  });
+  const cleanTitle = normalizeWorkerTitle(state.title || meta.title || jobId, 180) || jobId;
 
   const recentEvents = [];
   const eventsPath = join(jobDir, 'events.jsonl');
@@ -1529,9 +1599,11 @@ export function readJobDetail(jobId, { tailEvents = 40 } = {}) {
 
   return {
     jobId,
+    title: cleanTitle,
     meta,
     state,
     effectiveStatus,
+    displayStatus,
     diff,
     recentEvents,
     sessionExists,

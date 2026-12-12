@@ -1253,6 +1253,31 @@ export function applyProfileAction(payload) {
         break;
       }
 
+      case 'restoreProfileSnapshot': {
+        const enabled = payload.enabled !== undefined ? Boolean(payload.enabled) : true;
+        if (enabled && !catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        const entry = ensureEntry();
+        entry.enabled = enabled;
+        const canRestoreDefault = (candidateId) => {
+          if (typeof candidateId !== 'string' || !candidateId.trim()) return false;
+          if (candidateId === resolvedId) return enabled;
+          return (
+            modelById.has(candidateId) &&
+            Object.hasOwn(next.models, candidateId) &&
+            Boolean(next.models[candidateId]?.enabled)
+          );
+        };
+        if (canRestoreDefault(payload.defaultReviewer)) {
+          next.defaultReviewer = payload.defaultReviewer;
+        }
+        if (canRestoreDefault(payload.defaultWorker)) {
+          next.defaultWorker = payload.defaultWorker;
+        }
+        break;
+      }
+
       case 'setRoles': {
         if (!catalogModel) {
           throw new Error(`Unknown model: ${modelId}`);

@@ -226,8 +226,9 @@ describe('sidecars/panel v0.5 UI contracts', () => {
     );
     assert.equal(formatBillingCost({ billingType: 'subscription', costUsd: null }), '套餐');
     assert.equal(formatBillingCost({ billingType: 'free', costUsd: 0 }), '免费');
-    assert.equal(formatBillingCost({ billingType: 'unknown', costUsd: null }), '—');
+    assert.equal(formatBillingCost({ billingType: 'unknown', costUsd: null }), '未上报');
     assert.equal(formatBillingCost({ billingType: 'metered', costUsd: 31.21 }), '$31.21');
+    assert.equal(formatBillingCost({ billingType: 'metered', costUsd: 0.00003 }), '<$0.0001');
     assert.equal(formatTaskKindLabel({ taskKind: 'review' }), '审查');
     assert.equal(formatTaskKindLabel({ taskKind: 'execute' }), '执行');
     assert.equal(formatTaskKindLabel({ taskKind: 'bench', benchKind: 'edit' }), '评测·编辑');
@@ -235,7 +236,56 @@ describe('sidecars/panel v0.5 UI contracts', () => {
     api.setLang('en');
     assert.equal(formatBillingCost({ billingType: 'subscription', costUsd: null }), 'Plan');
     assert.equal(formatBillingCost({ billingType: 'free', costUsd: 0 }), 'Free');
+    assert.equal(formatBillingCost({ billingType: 'unknown', costUsd: null }), 'Unreported');
     assert.equal(formatTaskKindLabel({ taskKind: 'execute' }), 'Execute');
+  });
+
+  it('formats duration, zero tokens, worker titles, and mutually exclusive displayStatus cleanly', () => {
+    const appSrc = readFileSync(join(PANEL_DIR, 'app.js'), 'utf8');
+    const tokMatch = appSrc.match(/function formatTokenCount\(tokens\) \{[\s\S]*?\n  \}/);
+    const durMatch = appSrc.match(/function formatDuration\(ms\) \{[\s\S]*?\n  \}/);
+    const titleMatch = appSrc.match(/function normalizeWorkerTitle\(raw\) \{[\s\S]*?\n  \}/);
+    const statusMatch = appSrc.match(/function resolveDisplayStatus\(job\) \{[\s\S]*?\n  \}/);
+    assert.ok(tokMatch && durMatch && titleMatch && statusMatch, 'Could not locate v0.8 helpers in app.js');
+
+    const sandbox = {};
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${tokMatch[0]}\n${durMatch[0]}\n${titleMatch[0]}\n${statusMatch[0]}\nthis.h = { formatTokenCount, formatDuration, normalizeWorkerTitle, resolveDisplayStatus };`,
+      sandbox
+    );
+    const { formatTokenCount, formatDuration, normalizeWorkerTitle, resolveDisplayStatus } = sandbox.h;
+
+    // Zero output tokens renders as "0", never "—"
+    assert.equal(formatTokenCount(0), '0');
+    assert.equal(formatTokenCount(6), '6');
+    assert.equal(formatTokenCount(19400), '19K');
+    assert.equal(formatTokenCount(null), '—');
+
+    // Duration never formats as "1m60s"
+    assert.equal(formatDuration(119600), '2m');
+    assert.equal(formatDuration(61400), '1m1s');
+    assert.equal(formatDuration(6200), '6.2s');
+
+    // Markdown worker title cleaning strips # and backticks while preserving version numbers
+    assert.equal(
+      normalizeWorkerTitle('# 联合架构设计对抗评审：策略研究管线系统化 + `v3.5.1` 复核\n详细说明'),
+      '联合架构设计对抗评审：策略研究管线系统化 + v3.5.1 复核'
+    );
+
+    // Mutually exclusive displayStatus: oneshot idle -> completed, resumable with live session -> idle
+    assert.equal(
+      resolveDisplayStatus({ effectiveStatus: 'idle', sessionMode: 'oneshot', sessionExists: false }),
+      'completed'
+    );
+    assert.equal(
+      resolveDisplayStatus({ effectiveStatus: 'idle', sessionMode: 'resumable', sessionExists: true }),
+      'idle'
+    );
+    assert.equal(
+      resolveDisplayStatus({ effectiveStatus: 'orphaned', sessionMode: 'resumable', sessionExists: true }),
+      'orphaned'
+    );
   });
 
   it('formatRelativeTime renders localized relative ages cleanly', () => {

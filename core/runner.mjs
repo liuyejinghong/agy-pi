@@ -34,6 +34,7 @@ import {
   appendUsageLedger,
   generateJobId,
   getProcessStartTime,
+  normalizeWorkerTitle,
   redactText,
   resolveJobDir,
   safeUnlinkUnderBase,
@@ -1562,8 +1563,8 @@ export async function runPiTask({
           });
           const derivedTitle =
             typeof title === 'string' && title.trim()
-              ? title.trim()
-              : redactText(String(resolvedPrompt || prompt || mode).replace(/\s+/g, ' ').trim(), 72) ||
+              ? normalizeWorkerTitle(title, 120) || title.trim()
+              : normalizeWorkerTitle(redactText(String(resolvedPrompt || prompt || mode), 240), 120) ||
                 `${mode}: ${resolvedModel}`;
           writeJsonAtomic(join(obsJobDir, 'meta.json'), {
             jobId: obsJobId,

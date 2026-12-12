@@ -620,4 +620,27 @@ describe('core/catalog.mjs', () => {
       /Invalid providerKey/
     );
   });
+
+  it('atomically restores enabled flag and previous defaults via restoreProfileSnapshot', () => {
+    applyProfileAction({ action: 'setEnabled', modelId: 'channel-a/model-pro', enabled: true });
+    applyProfileAction({ action: 'setEnabled', modelId: 'channel-b/model-long', enabled: true });
+    applyProfileAction({ action: 'setUnifiedDefault', modelId: 'channel-a/model-pro' });
+
+    // Disabling default model A reassigns defaults to B
+    let snap = applyProfileAction({ action: 'setEnabled', modelId: 'channel-a/model-pro', enabled: false });
+    assert.equal(snap.defaultReviewer, 'channel-b/model-long');
+    assert.equal(snap.defaultWorker, 'channel-b/model-long');
+
+    // Undo via restoreProfileSnapshot restores A AND both default pointers
+    snap = applyProfileAction({
+      action: 'restoreProfileSnapshot',
+      modelId: 'channel-a/model-pro',
+      enabled: true,
+      defaultReviewer: 'channel-a/model-pro',
+      defaultWorker: 'channel-a/model-pro',
+    });
+    assert.equal(snap.models.find((m) => m.id === 'channel-a/model-pro')?.enabled, true);
+    assert.equal(snap.defaultReviewer, 'channel-a/model-pro');
+    assert.equal(snap.defaultWorker, 'channel-a/model-pro');
+  });
 });

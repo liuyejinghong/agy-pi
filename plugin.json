@@ -1,7 +1,7 @@
 {
   "name": "agy-relay",
   "displayName": "Agy Relay",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Multi-harness (Pi + OpenCode + ZCode + Codex) model manager & Worker telemetry side panel, resumable containerized external Worker runtime, clean-room adversarial reviewer, and closed-book benchmark runner for Antigravity.",
   "logo": "assets/logo.svg",
   "author": {

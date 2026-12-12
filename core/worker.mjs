@@ -35,6 +35,7 @@ import {
   getProcessStartTime,
   killProcessTree,
   maybeRunLazyGc,
+  normalizeWorkerTitle,
   readJsonSafe,
   redactObject,
   redactText,
@@ -586,9 +587,9 @@ export async function runWorkerTask({
     mkdirSync(join(agentDir, 'agents'), { recursive: true, mode: 0o700 });
 
     const effectiveTitle =
-      (typeof title === 'string' && title.trim()) ||
-      frozenMeta?.title ||
-      redactText(prompt, 72) ||
+      (typeof title === 'string' && title.trim() ? normalizeWorkerTitle(title, 120) || title.trim() : '') ||
+      (frozenMeta?.title ? normalizeWorkerTitle(frozenMeta.title, 120) || frozenMeta.title : '') ||
+      normalizeWorkerTitle(redactText(prompt, 240), 120) ||
       resolvedJobId;
 
     if (action === 'run') {

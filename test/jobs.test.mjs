@@ -23,9 +23,11 @@ import {
   diffTreeSnapshots,
   gcJobs,
   listJobs,
+  normalizeWorkerTitle,
   queryUsageSummary,
   redactObject,
   redactText,
+  resolveDisplayStatus,
   resolveJobDir,
   resolveUsageLedgerPath,
   runVerificationCommand,
@@ -346,5 +348,73 @@ describe('core/jobs.mjs', () => {
     assert.equal(existsSync(join(agentDir, 'mcp.json')), false);
     assert.equal(existsSync(join(agentDir, 'mcp-auth.json')), false);
     assert.equal(existsSync(join(agentDir, 'models.json')), false);
+  });
+
+  it('normalizes markdown worker titles and computes mutually exclusive summary counts', () => {
+    const cfgDir = makeTempDir('agy-pi-jobs-summary-mutex-');
+    process.env.AGY_PI_CONFIG_DIR = cfgDir;
+    process.env.AGY_RELAY_CONFIG_DIR = cfgDir;
+
+    assert.equal(
+      normalizeWorkerTitle('## Audit `v3.5.1` [spec](https://example.com) **critical**\nDetails'),
+      'Audit v3.5.1 spec critical'
+    );
+    assert.equal(
+      resolveDisplayStatus({ effectiveStatus: 'idle', sessionMode: 'oneshot', sessionExists: false }),
+      'completed'
+    );
+    assert.equal(
+      resolveDisplayStatus({ effectiveStatus: 'idle', sessionMode: 'resumable', sessionExists: true }),
+      'idle'
+    );
+
+    // 1. Completed oneshot review (must count under completed, NOT idle)
+    const revDir = resolveJobDir('r-20261212-120000-aaaaaa');
+    mkdirSync(revDir, { recursive: true });
+    writeJsonAtomic(join(revDir, 'state.json'), {
+      jobId: 'r-20261212-120000-aaaaaa',
+      title: '# Review `core/jobs.mjs`',
+      sessionMode: 'oneshot',
+      taskKind: 'review',
+      status: 'completed',
+      updatedAt: new Date().toISOString(),
+    });
+
+    // 2. Resumable idle worker with active session (must count under idle)
+    const wkDir = resolveJobDir('w-20261212-120100-bbbbbb');
+    mkdirSync(join(wkDir, 'runtime'), { recursive: true });
+    writeFileSync(join(wkDir, 'runtime', 'session.jsonl'), '{"type":"session"}\n');
+    writeJsonAtomic(join(wkDir, 'state.json'), {
+      jobId: 'w-20261212-120100-bbbbbb',
+      title: 'Resumable worker',
+      sessionMode: 'resumable',
+      taskKind: 'execute',
+      status: 'idle',
+      updatedAt: new Date().toISOString(),
+    });
+
+    const listed = listJobs({ includeClosed: true });
+    assert.equal(listed.summary.total, 2);
+    assert.equal(listed.summary.running, 0);
+    assert.equal(listed.summary.idle, 1);
+    assert.equal(listed.summary.completed, 1);
+    assert.equal(listed.summary.stopped, 0);
+    assert.equal(listed.summary.failed, 0);
+    assert.equal(listed.summary.closed, 0);
+    assert.equal(
+      listed.summary.running +
+        listed.summary.idle +
+        listed.summary.completed +
+        listed.summary.stopped +
+        listed.summary.failed +
+        listed.summary.closed,
+      listed.summary.total
+    );
+
+    const revJob = listed.jobs.find((j) => j.jobId === 'r-20261212-120000-aaaaaa');
+    assert.equal(revJob.title, 'Review core/jobs.mjs');
+    assert.equal(revJob.displayStatus, 'completed');
+    const wkJob = listed.jobs.find((j) => j.jobId === 'w-20261212-120100-bbbbbb');
+    assert.equal(wkJob.displayStatus, 'idle');
   });
 });
