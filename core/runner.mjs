@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
@@ -29,7 +29,22 @@ import {
   resolveModelSelection,
   resolvePiAgentDir,
 } from './catalog.mjs';
-import { redactText, safeUnlinkUnderBase } from './jobs.mjs';
+import {
+  appendJobEvent,
+  appendUsageLedger,
+  generateJobId,
+  getProcessStartTime,
+  redactText,
+  resolveJobDir,
+  safeUnlinkUnderBase,
+  writeJsonAtomic,
+} from './jobs.mjs';
+import {
+  buildUsageLedgerEntry,
+  formatCanonicalLedgerModelId,
+  inferModelIdentity,
+  mapRawModeToTaskKind,
+} from './usage.mjs';
 import {
   buildOpenCodeEnv,
   buildOpenCodeRunArgs,
@@ -412,6 +427,18 @@ export function extractCostUsd(usage) {
     Number(cost.output || 0) +
     Number(cost.cacheRead || 0) +
     Number(cost.cacheWrite || 0)
+  );
+}
+
+function hasReportedCost(usage) {
+  const cost = usage?.cost;
+  if (!cost || typeof cost !== 'object') return false;
+  return (
+    (typeof cost.total === 'number' && Number.isFinite(cost.total)) ||
+    (typeof cost.input === 'number' && Number.isFinite(cost.input)) ||
+    (typeof cost.output === 'number' && Number.isFinite(cost.output)) ||
+    (typeof cost.cacheRead === 'number' && Number.isFinite(cost.cacheRead)) ||
+    (typeof cost.cacheWrite === 'number' && Number.isFinite(cost.cacheWrite))
   );
 }
 
@@ -806,6 +833,11 @@ export async function runPiTask({
   allowImages = false,
   timeoutSec = 0,
   tmpRoot = DEFAULT_TMP_ROOT,
+  source = 'cli',
+  batchId = null,
+  batchIndex = null,
+  title = null,
+  abortSignal = null,
 } = {}) {
   if (!['ping', 'review', 'bench', 'exec'].includes(mode)) {
     throw new Error(`Invalid mode "${mode}". Expected one of: ping, review, bench, exec.`);
@@ -945,6 +977,14 @@ export async function runPiTask({
   mkdirSync(runDir, { mode: 0o700 });
 
   const startTime = performance.now();
+  const runStartIso = new Date().toISOString();
+  const runId = randomUUID();
+  const taskKind = mapRawModeToTaskKind(mode);
+  const isFreeModel = Boolean(
+    catalogModel?.cost &&
+      Number(catalogModel.cost.input) === 0 &&
+      Number(catalogModel.cost.output) === 0
+  );
   let child = null;
   let timeoutHandle = null;
   let sigkillHandle = null;
@@ -953,7 +993,73 @@ export async function runPiTask({
   let onSigInt = null;
   let onSigTerm = null;
   let onSigHup = null;
+  let onExternalAbort = null;
   let authLinkPathToClean = null;
+
+  // Hoisted telemetry & lifecycle tracking so finally() always records observed usage after spawn
+  let processSpawned = false;
+  let actualProvider = null;
+  let actualModel = null;
+  let actualThinking = null;
+  let stopReason = null;
+  let turns = 0;
+  let peakContextTokens = 0;
+  let freshInputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  let compactions = 0;
+  let costUsd = 0;
+  let costReported = false;
+  let subagentRuns = 0;
+  let ledgerFinalStatus = null;
+  let ledgerFinalOk = false;
+
+  // Lightweight live observation in ~/.config/agy-relay/jobs/ for non-ping runs
+  let obsJobId = null;
+  let obsJobDir = null;
+  let obsStatePath = null;
+  let obsState = null;
+  let obsCommitted = false;
+  let lastObsFlushPerf = 0;
+
+  const buildObsTelemetry = () => {
+    const denom = freshInputTokens + cacheReadTokens;
+    return {
+      turns,
+      runTurns: turns,
+      maxTurns: null,
+      peakContextTokens,
+      contextWindow: catalogModel?.contextWindow || null,
+      freshInputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      outputTokens,
+      reasoningTokens,
+      compactions,
+      subagentRuns,
+      costUsd: costReported ? Number(costUsd.toFixed(6)) : null,
+      costReported,
+      cacheHitRate: denom > 0 ? Number((cacheReadTokens / denom).toFixed(4)) : null,
+      durationMs: Math.max(0, Math.round(performance.now() - startTime)),
+    };
+  };
+
+  const flushObsState = (force = false) => {
+    if (!obsState || !obsStatePath) return;
+    const now = performance.now();
+    if (!force && now - lastObsFlushPerf < 500) return;
+    lastObsFlushPerf = now;
+    obsState.updatedAt = new Date().toISOString();
+    obsState.telemetry = buildObsTelemetry();
+    obsState.runTelemetry = obsState.telemetry;
+    try {
+      writeJsonAtomic(obsStatePath, obsState);
+    } catch {
+      // non-fatal observation flush error
+    }
+  };
 
   const terminateChild = () => {
     if (!child || !child.pid) return;
@@ -1343,6 +1449,13 @@ export async function runPiTask({
       }
     }
 
+    if (abortSignal?.aborted) {
+      abortedBySignal = 'ABORT';
+      const err = new Error(`${targetHarness} task aborted before spawn`);
+      err.code = 'EABORTED';
+      throw err;
+    }
+
     child = spawn(spawnCmd, spawnArgs, {
       cwd: execCwd,
       env: spawnEnv,
@@ -1351,7 +1464,93 @@ export async function runPiTask({
     });
 
     if (child.pid) {
+      processSpawned = true;
       writeFileSync(join(runDir, 'child-pid'), `${child.pid}\n`, { mode: 0o600 });
+
+      if (mode !== 'ping') {
+        try {
+          obsJobId = generateJobId(new Date(), { prefix: 'r' });
+          obsJobDir = resolveJobDir(obsJobId);
+          obsStatePath = join(obsJobDir, 'state.json');
+          mkdirSync(obsJobDir, { recursive: true, mode: 0o700 });
+          const obsIdentity = inferModelIdentity({
+            model: resolvedModel,
+            harness: targetHarness,
+            provider: targetProvider,
+          });
+          const derivedTitle =
+            typeof title === 'string' && title.trim()
+              ? title.trim()
+              : redactText(String(resolvedPrompt || prompt || mode).replace(/\s+/g, ' ').trim(), 72) ||
+                `${mode}: ${resolvedModel}`;
+          writeJsonAtomic(join(obsJobDir, 'meta.json'), {
+            jobId: obsJobId,
+            title: derivedTitle,
+            taskKind,
+            rawMode: mode,
+            sessionMode: 'oneshot',
+            benchKind: mode === 'bench' ? benchKind : null,
+            harness: obsIdentity.harness,
+            provider: obsIdentity.provider,
+            channel: obsIdentity.channel,
+            preset: mode === 'review' ? 'clean-room' : mode,
+            model: resolvedModel,
+            thinking: resolvedThinking,
+            cwd: execCwd,
+            createdAt: runStartIso,
+          });
+          obsState = {
+            jobId: obsJobId,
+            title: derivedTitle,
+            taskKind,
+            rawMode: mode,
+            sessionMode: 'oneshot',
+            benchKind: mode === 'bench' ? benchKind : null,
+            harness: obsIdentity.harness,
+            provider: obsIdentity.provider,
+            channel: obsIdentity.channel,
+            preset: mode === 'review' ? 'clean-room' : mode,
+            model: resolvedModel,
+            thinking: resolvedThinking,
+            cwd: execCwd,
+            status: 'running',
+            runSeq: 1,
+            supervisorPid: process.pid,
+            supervisorStartTime: getProcessStartTime(process.pid),
+            childPid: child.pid,
+            childStartTime: getProcessStartTime(child.pid),
+            startedAt: runStartIso,
+            lastRunStartedAt: runStartIso,
+            updatedAt: runStartIso,
+            finishedAt: null,
+            closedAt: null,
+            sessionExpired: true,
+            currentActivity: `Running ${mode}...`,
+            telemetry: buildObsTelemetry(),
+            runTelemetry: buildObsTelemetry(),
+            alert: null,
+            verification: null,
+            diffSummary: null,
+            whitelistViolation: null,
+            lastError: null,
+          };
+          writeJsonAtomic(obsStatePath, obsState);
+          appendJobEvent(obsJobDir, {
+            type: 'run_start',
+            action: mode,
+            runSeq: 1,
+            harness: targetHarness,
+            model: resolvedModel,
+            preset: mode,
+            promptPreview: redactText(String(prompt || ''), 120),
+          });
+        } catch {
+          obsJobId = null;
+          obsJobDir = null;
+          obsStatePath = null;
+          obsState = null;
+        }
+      }
     }
 
     const handleSignal = (sig) => {
@@ -1364,6 +1563,10 @@ export async function runPiTask({
     process.once('SIGINT', onSigInt);
     process.once('SIGTERM', onSigTerm);
     process.once('SIGHUP', onSigHup);
+    if (abortSignal) {
+      onExternalAbort = () => handleSignal('ABORT');
+      abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     if (Number.isFinite(timeoutSec) && timeoutSec > 0) {
       timeoutHandle = setTimeout(() => {
@@ -1373,19 +1576,6 @@ export async function runPiTask({
       timeoutHandle.unref();
     }
 
-    let actualProvider = null;
-    let actualModel = null;
-    let actualThinking = null;
-    let stopReason = null;
-    let turns = 0;
-    let peakContextTokens = 0;
-    let freshInputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    let outputTokens = 0;
-    let compactions = 0;
-    let costUsd = 0;
-    let subagentRuns = 0;
     let finalText = '';
     let lastAssistantText = '';
     let lastNonEmptyText = '';
@@ -1435,7 +1625,14 @@ export async function runPiTask({
         cacheReadTokens += cacheRead;
         cacheWriteTokens += cacheWrite;
         outputTokens += out;
-        costUsd += extractCostUsd(usage);
+        if (hasReportedCost(usage)) {
+          costReported = true;
+          costUsd += extractCostUsd(usage);
+        }
+      }
+      if (obsState) {
+        obsState.currentActivity = `Turn ${turns} completed`;
+        flushObsState(false);
       }
     };
 
@@ -1511,7 +1708,15 @@ export async function runPiTask({
           cacheReadTokens += u.cacheRead;
           cacheWriteTokens += u.cacheWrite;
           outputTokens += u.output;
-          costUsd += parsed.costUsd;
+          reasoningTokens += u.reasoning || 0;
+          if (parsed.costReported && typeof parsed.costUsd === 'number') {
+            costReported = true;
+            costUsd += parsed.costUsd;
+          }
+          if (obsState) {
+            obsState.currentActivity = `Turn ${turns} completed`;
+            flushObsState(false);
+          }
           const stepText = ocStepTextParts.join('\n').trim();
           lastAssistantText = stepText;
           if (stepText) {
@@ -1559,7 +1764,15 @@ export async function runPiTask({
           cacheReadTokens += u.cacheRead;
           cacheWriteTokens += u.cacheWrite;
           outputTokens += u.output;
-          costUsd += parsed.costUsd || 0;
+          reasoningTokens += u.reasoning || 0;
+          if (parsed.costReported && typeof parsed.costUsd === 'number') {
+            costReported = true;
+            costUsd += parsed.costUsd;
+          }
+          if (obsState) {
+            obsState.currentActivity = `Turn ${turns} completed`;
+            flushObsState(false);
+          }
           lastAssistantText = parsed.text || ocStepTextParts.join('').trim();
           if (lastAssistantText) lastNonEmptyText = lastAssistantText;
           if (stopReason === 'stop' || stopReason === 'end_turn') {
@@ -1713,22 +1926,27 @@ export async function runPiTask({
 
     const resolvedActualProvider =
       actualProvider || (targetHarness === 'opencode' ? null : targetProvider);
-    const formattedActualModel =
-      targetHarness === 'opencode'
-        ? resolvedModel
-        : targetHarness === 'zcode'
-          ? actualProvider && actualModel
-            ? `zc:${actualProvider}/${actualModel}`
-            : resolvedModel
-          : resolvedActualProvider === 'magpie'
-            ? actualModel || rawModelId
-            : actualModel && !actualModel.includes('/')
-              ? `${resolvedActualProvider}/${actualModel}`
-              : actualModel || resolvedModel;
+    const formattedActualModel = formatCanonicalLedgerModelId({
+      harness: targetHarness,
+      provider: resolvedActualProvider,
+      model: targetHarness === 'opencode' ? resolvedModel : actualModel || rawModelId,
+      fallbackModel: resolvedModel,
+    });
+
+    const overallOk = !timedOut && !abortedBySignal && !failureDetail;
+    ledgerFinalOk = overallOk;
+    ledgerFinalStatus = timedOut
+      ? 'timeout'
+      : abortedBySignal
+        ? 'aborted'
+        : failureDetail
+          ? 'failed'
+          : 'success';
 
     const baseResult = {
-      ok: !timedOut && !abortedBySignal && !failureDetail,
+      ok: overallOk,
       mode,
+      taskKind,
       harness: targetHarness,
       requestedModel: resolvedModel,
       requestedThinking: resolvedThinking,
@@ -1751,13 +1969,52 @@ export async function runPiTask({
       cacheReadTokens,
       cacheWriteTokens,
       outputTokens,
+      reasoningTokens,
       compactions,
       costUsd: roundedCostUsd,
+      costReported,
       durationMs,
       finalText,
       ...(!finalText && lastNonEmptyText ? { partialText: lastNonEmptyText } : {}),
       ...(mode === 'bench' && benchKind === 'edit' && diff !== undefined ? { diff } : {}),
     };
+
+    if (obsState && obsStatePath) {
+      const nowIso = new Date().toISOString();
+      const obsStatus = abortedBySignal ? 'stopped' : overallOk ? 'completed' : 'failed';
+      obsState.status = obsStatus;
+      obsState.supervisorPid = null;
+      obsState.supervisorStartTime = null;
+      obsState.childPid = null;
+      obsState.childStartTime = null;
+      obsState.updatedAt = nowIso;
+      obsState.finishedAt = nowIso;
+      obsState.model = formattedActualModel;
+      obsState.provider = resolvedActualProvider || obsState.provider;
+      obsState.currentActivity = obsStatus === 'completed' ? 'Completed' : obsStatus === 'stopped' ? 'Stopped' : 'Failed';
+      obsState.telemetry = buildObsTelemetry();
+      obsState.runTelemetry = obsState.telemetry;
+      obsState.lastError = overallOk
+        ? null
+        : timedOut
+          ? `Timed out after ${timeoutSec}s`
+          : abortedBySignal
+            ? `Aborted by ${abortedBySignal}`
+            : failureDetail || null;
+      try {
+        writeJsonAtomic(obsStatePath, obsState);
+        obsCommitted = true;
+        appendJobEvent(obsJobDir, {
+          type: 'run_end',
+          runSeq: 1,
+          status: obsStatus,
+          ok: overallOk,
+          ...(obsState.lastError ? { error: redactText(obsState.lastError, 120) } : {}),
+        });
+      } catch {
+        // non-fatal
+      }
+    }
 
     if (timedOut) {
       const err = new Error(`${targetHarness} task timed out after ${timeoutSec}s (model: ${resolvedModel})`);
@@ -1788,9 +2045,90 @@ export async function runPiTask({
     if (onSigInt) process.off('SIGINT', onSigInt);
     if (onSigTerm) process.off('SIGTERM', onSigTerm);
     if (onSigHup) process.off('SIGHUP', onSigHup);
+    if (abortSignal && onExternalAbort) {
+      abortSignal.removeEventListener('abort', onExternalAbort);
+    }
 
     if (child && child.pid) {
       killProcessGroup(child.pid, 'SIGKILL');
+    }
+
+    if (obsState && obsStatePath && !obsCommitted) {
+      const nowIso = new Date().toISOString();
+      const obsStatus = abortedBySignal ? 'stopped' : 'failed';
+      obsState.status = obsStatus;
+      obsState.supervisorPid = null;
+      obsState.supervisorStartTime = null;
+      obsState.childPid = null;
+      obsState.childStartTime = null;
+      obsState.updatedAt = nowIso;
+      obsState.finishedAt = nowIso;
+      obsState.currentActivity = obsStatus === 'stopped' ? 'Stopped' : 'Failed';
+      obsState.telemetry = buildObsTelemetry();
+      obsState.runTelemetry = obsState.telemetry;
+      try {
+        writeJsonAtomic(obsStatePath, obsState);
+        obsCommitted = true;
+      } catch {
+        // ignore
+      }
+    }
+
+    if (processSpawned && resolvedModel) {
+      const resolvedActualProvider =
+        actualProvider || (targetHarness === 'opencode' ? null : targetProvider);
+      const ledgerModel = formatCanonicalLedgerModelId({
+        harness: targetHarness,
+        provider: resolvedActualProvider,
+        model: targetHarness === 'opencode' ? resolvedModel : actualModel || rawModelId,
+        fallbackModel: resolvedModel,
+      });
+      const finalStatus =
+        ledgerFinalStatus ||
+        (timedOut ? 'timeout' : abortedBySignal ? 'aborted' : 'failed');
+      const finalOk = ledgerFinalStatus ? ledgerFinalOk : false;
+      const idemKey =
+        mode === 'bench' && batchId != null && batchIndex != null
+          ? `bench:${batchId}:${batchIndex}`
+          : `run:${runId}`;
+      try {
+        appendUsageLedger(
+          buildUsageLedgerEntry({
+            idempotencyKey: idemKey,
+            taskKind,
+            rawMode: mode,
+            sessionMode: 'oneshot',
+            source,
+            harness: targetHarness,
+            provider: resolvedActualProvider,
+            requestedModel: resolvedModel,
+            model: ledgerModel,
+            thinking: actualThinking || resolvedThinking,
+            status: finalStatus,
+            ok: finalOk,
+            turns,
+            freshInputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            outputTokens,
+            reasoningTokens,
+            costUsd: costReported ? Number(costUsd.toFixed(6)) : null,
+            costReported,
+            isFreeModel,
+            usageQuality:
+              finalStatus === 'timeout' || finalStatus === 'aborted'
+                ? turns > 0 || outputTokens > 0 || freshInputTokens > 0
+                  ? 'partial'
+                  : 'unknown'
+                : 'complete',
+            durationMs: Math.max(0, Math.round(performance.now() - startTime)),
+            ...(obsJobId ? { jobId: obsJobId } : {}),
+            ...(mode === 'bench' ? { benchKind, batchId, batchIndex } : {}),
+          })
+        );
+      } catch {
+        // Never override primary task error or block cleanup
+      }
     }
 
     if (authLinkPathToClean) {
@@ -1815,9 +2153,23 @@ export async function runBenchMatrix({
   allowContextFiles = false,
   timeoutSec = 0,
   tmpRoot = DEFAULT_TMP_ROOT,
+  abortSignal = null,
 } = {}) {
   if (!Array.isArray(modelIds) || modelIds.length === 0) {
     throw new Error('modelIds must be a non-empty array.');
+  }
+
+  const batchId = randomUUID().slice(0, 12);
+  const matrixAbort = new AbortController();
+  const triggerAbort = () => {
+    if (!matrixAbort.signal.aborted) matrixAbort.abort();
+  };
+  process.once('SIGINT', triggerAbort);
+  process.once('SIGTERM', triggerAbort);
+  process.once('SIGHUP', triggerAbort);
+  if (abortSignal) {
+    if (abortSignal.aborted) triggerAbort();
+    else abortSignal.addEventListener('abort', triggerAbort, { once: true });
   }
 
   const limit = Math.max(1, Math.min(Number(concurrency) || 3, modelIds.length));
@@ -1826,6 +2178,7 @@ export async function runBenchMatrix({
 
   const worker = async () => {
     while (true) {
+      if (matrixAbort.signal.aborted) return;
       const idx = nextIndex;
       nextIndex += 1;
       if (idx >= modelIds.length) return;
@@ -1842,6 +2195,9 @@ export async function runBenchMatrix({
           allowContextFiles,
           timeoutSec,
           tmpRoot,
+          batchId,
+          batchIndex: idx,
+          abortSignal: matrixAbort.signal,
         });
       } catch (err) {
         results[idx] = {
@@ -1856,6 +2212,15 @@ export async function runBenchMatrix({
     }
   };
 
-  await Promise.all(Array.from({ length: limit }, () => worker()));
-  return results;
+  try {
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+  } finally {
+    process.off('SIGINT', triggerAbort);
+    process.off('SIGTERM', triggerAbort);
+    process.off('SIGHUP', triggerAbort);
+    if (abortSignal) {
+      abortSignal.removeEventListener('abort', triggerAbort);
+    }
+  }
+  return results.filter(Boolean);
 }

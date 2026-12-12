@@ -47,6 +47,11 @@ import {
   safeUnlinkUnderBase,
   writeJsonAtomic,
 } from './jobs.mjs';
+import {
+  buildUsageLedgerEntry,
+  formatCanonicalLedgerModelId,
+  inferModelIdentity,
+} from './usage.mjs';
 import { discoverHostMcpServers, startMcpBridge } from './mcp-bridge.mjs';
 import {
   buildOpenCodeEnv,
@@ -214,6 +219,7 @@ export async function runWorkerTask({
 
   let runSeq = 1;
   let runStarted = false;
+  let processSpawned = false;
   let finalStateCommitted = false;
   let currentState = null;
   let presetDef = null;
@@ -222,6 +228,7 @@ export async function runWorkerTask({
   let rawModelId = null;
   let isLocalTarget = true;
   let targetAuthType = 'api_key';
+  let isFreeModel = false;
   let resolvedModel = null;
   let resolvedThinking = null;
   let opencodeSessionId = null;
@@ -234,10 +241,14 @@ export async function runWorkerTask({
   let runCacheRead = 0;
   let runCacheWrite = 0;
   let runOutput = 0;
+  let runReasoningTokens = 0;
   let runCompactions = 0;
   let runCostUsd = 0;
+  let runCostReported = false;
   let runPeakContext = 0;
   let runSubagentRuns = 0;
+  let ledgerFinalStatus = null;
+  let ledgerFinalOk = false;
 
   let actualProvider = null;
   let actualModel = null;
@@ -463,6 +474,12 @@ export async function runWorkerTask({
       resolvedModel = sel.id;
       catalogModel = sel.catalogModel;
     }
+
+    isFreeModel = Boolean(
+      catalogModel?.cost &&
+        Number(catalogModel.cost.input) === 0 &&
+        Number(catalogModel.cost.output) === 0
+    );
 
     if (effectiveBaseUrl) {
       isLocalTarget = isLoopbackUrl(effectiveBaseUrl);
@@ -961,6 +978,27 @@ export async function runWorkerTask({
     }
 
     const prevTel = prevState?.telemetry || {};
+    const buildRunTelemetryObject = () => {
+      const denom = runFreshInput + runCacheRead;
+      const runCacheHitRate = denom > 0 ? Number((runCacheRead / denom).toFixed(4)) : null;
+      return {
+        turns: runTurns,
+        maxTurns: effectiveMaxTurns,
+        peakContextTokens: runPeakContext,
+        freshInputTokens: runFreshInput,
+        cacheReadTokens: runCacheRead,
+        cacheWriteTokens: runCacheWrite,
+        outputTokens: runOutput,
+        reasoningTokens: runReasoningTokens,
+        compactions: runCompactions,
+        subagentRuns: runSubagentRuns,
+        costUsd: runCostReported ? Number(runCostUsd.toFixed(6)) : null,
+        costReported: runCostReported,
+        cacheHitRate: runCacheHitRate,
+        durationMs: Math.max(0, Math.round(performance.now() - runStartPerf)),
+      };
+    };
+
     const buildTelemetryObject = () => {
       const totalFresh = Number(prevTel.freshInputTokens || 0) + runFreshInput;
       const totalCacheRead = Number(prevTel.cacheReadTokens || 0) + runCacheRead;
@@ -984,9 +1022,11 @@ export async function runWorkerTask({
         cacheReadTokens: totalCacheRead,
         cacheWriteTokens: totalCacheWrite,
         outputTokens: totalOutput,
+        reasoningTokens: Number(prevTel.reasoningTokens || 0) + runReasoningTokens,
         compactions: Number(prevTel.compactions || 0) + runCompactions,
         subagentRuns: Number(prevTel.subagentRuns || 0) + runSubagentRuns,
         costUsd: totalCost,
+        costReported: Boolean(prevTel.costReported) || runCostReported,
         ttftMs,
         tokPerSec,
         cacheHitRate,
@@ -995,11 +1035,22 @@ export async function runWorkerTask({
       };
     };
 
+    const workerTaskKind = presetDef.allowWrite ? 'execute' : 'review';
+    const workerIdentity = inferModelIdentity({
+      model: resolvedModel,
+      harness: targetHarness,
+      provider: targetProvider,
+    });
+
     currentState = {
       jobId: resolvedJobId,
       title: effectiveTitle,
-      harness: targetHarness,
-      provider: targetProvider,
+      taskKind: workerTaskKind,
+      rawMode: 'worker',
+      sessionMode: 'resumable',
+      harness: workerIdentity.harness,
+      provider: workerIdentity.provider,
+      channel: workerIdentity.channel,
       preset: presetDef.id,
       model: resolvedModel,
       thinking: resolvedThinking,
@@ -1020,9 +1071,10 @@ export async function runWorkerTask({
       sessionExpired: false,
       currentActivity: 'Starting worker...',
       telemetry: buildTelemetryObject(),
+      runTelemetry: buildRunTelemetryObject(),
       alert: null,
       verification: null,
-      diffSummary: prevState?.diffSummary || null,
+      diffSummary: null,
       whitelistViolation: null,
       lastError: null,
     };
@@ -1047,6 +1099,7 @@ export async function runWorkerTask({
       lastFlushPerf = now;
       currentState.updatedAt = new Date().toISOString();
       currentState.telemetry = buildTelemetryObject();
+      currentState.runTelemetry = buildRunTelemetryObject();
       currentState.alert = alertState;
       if (opencodeSessionId) {
         currentState.opencodeSessionId = opencodeSessionId;
@@ -1073,6 +1126,7 @@ export async function runWorkerTask({
     });
 
     if (child.pid) {
+      processSpawned = true;
       spawnedChildPid = child.pid;
       spawnedChildStartTime = getProcessStartTime(child.pid);
       currentState.childPid = child.pid;
@@ -1131,7 +1185,10 @@ export async function runWorkerTask({
         runCacheRead += cacheRead;
         runCacheWrite += cacheWrite;
         runOutput += out;
-        runCostUsd += extractCostUsd(usage);
+        if (usage.cost && typeof usage.cost === 'object') {
+          runCostReported = true;
+          runCostUsd += extractCostUsd(usage);
+        }
       }
     };
 
@@ -1301,7 +1358,11 @@ export async function runWorkerTask({
           runCacheRead += u.cacheRead;
           runCacheWrite += u.cacheWrite;
           runOutput += u.output;
-          runCostUsd += parsed.costUsd;
+          runReasoningTokens += u.reasoning || 0;
+          if (parsed.costReported && typeof parsed.costUsd === 'number') {
+            runCostReported = true;
+            runCostUsd += parsed.costUsd;
+          }
           const stepText = ocStepTextParts.join('\n').trim();
           lastAssistantText = stepText;
           if (stepText) {
@@ -1449,7 +1510,11 @@ export async function runWorkerTask({
           runCacheRead += u.cacheRead;
           runCacheWrite += u.cacheWrite;
           runOutput += u.output;
-          runCostUsd += parsed.costUsd || 0;
+          runReasoningTokens += u.reasoning || 0;
+          if (parsed.costReported && typeof parsed.costUsd === 'number') {
+            runCostReported = true;
+            runCostUsd += parsed.costUsd;
+          }
           const resultText = parsed.text || ocStepTextParts.join('').trim();
           lastAssistantText = resultText;
           if (resultText) finalText = resultText;
@@ -1820,13 +1885,25 @@ export async function runWorkerTask({
     currentState.finishedAt = nowIso;
     currentState.currentActivity = finalStatus === 'failed' ? 'Failed' : 'Idle';
     currentState.telemetry = buildTelemetryObject();
+    currentState.runTelemetry = buildRunTelemetryObject();
     currentState.alert = alertState;
     currentState.verification = verification;
-    currentState.diffSummary = diffResult ? diffResult.summary : currentState.diffSummary;
+    currentState.diffSummary = diffResult ? diffResult.summary : null;
     currentState.whitelistViolation = whitelistCheck.ok ? null : whitelistCheck.violations;
     currentState.lastError = lastError;
     writeJsonAtomic(statePath, currentState);
     finalStateCommitted = true;
+
+    ledgerFinalOk = overallOk;
+    ledgerFinalStatus = timedOut
+      ? 'timeout'
+      : abortedBySignal
+        ? 'aborted'
+        : onlyMaxTurnsCutoff
+          ? 'cutoff'
+          : overallOk
+            ? 'success'
+            : 'failed';
 
     appendJobEvent(jobDir, {
       type: 'run_end',
@@ -1838,18 +1915,12 @@ export async function runWorkerTask({
 
     const resolvedActualProvider =
       actualProvider || (targetHarness === 'opencode' ? null : targetProvider);
-    const formattedActualModel =
-      targetHarness === 'opencode'
-        ? resolvedModel
-        : targetHarness === 'zcode'
-          ? actualProvider && actualModel
-            ? `zc:${actualProvider}/${actualModel}`
-            : resolvedModel
-          : resolvedActualProvider === 'magpie'
-            ? actualModel || rawModelId
-            : actualModel && !actualModel.includes('/')
-              ? `${resolvedActualProvider}/${actualModel}`
-              : actualModel || resolvedModel;
+    const formattedActualModel = formatCanonicalLedgerModelId({
+      harness: targetHarness,
+      provider: resolvedActualProvider,
+      model: targetHarness === 'opencode' ? resolvedModel : actualModel || rawModelId,
+      fallbackModel: resolvedModel,
+    });
 
     const result = {
       ok: overallOk,
@@ -1948,37 +2019,56 @@ export async function runWorkerTask({
       safeUnlinkUnderBase(jobDir, relSecret);
     }
 
-    // Only append usage ledger if the run actually started (locks acquired + runSeq committed)
-    if (runStarted && presetDef && resolvedModel) {
-      const ledgerProvider = actualProvider || targetProvider;
-      const ledgerModel =
-        targetHarness === 'opencode'
-          ? resolvedModel
-          : targetHarness === 'zcode'
-            ? actualProvider && actualModel
-              ? `zc:${actualProvider}/${actualModel}`
-              : resolvedModel
-            : ledgerProvider === 'magpie'
-              ? actualModel || rawModelId
-              : actualModel && !actualModel.includes('/')
-                ? `${ledgerProvider}/${actualModel}`
-                : actualModel || resolvedModel;
+    // Only append usage ledger if the harness child process actually spawned
+    if (processSpawned && presetDef && resolvedModel) {
+      const ledgerProvider = actualProvider || (targetHarness === 'opencode' ? null : targetProvider);
+      const ledgerModel = formatCanonicalLedgerModelId({
+        harness: targetHarness,
+        provider: ledgerProvider,
+        model: targetHarness === 'opencode' ? resolvedModel : actualModel || rawModelId,
+        fallbackModel: resolvedModel,
+      });
+      const finalStatus =
+        ledgerFinalStatus ||
+        (timedOut ? 'timeout' : abortedBySignal ? 'aborted' : 'failed');
+      const finalOk = ledgerFinalStatus ? ledgerFinalOk : false;
       try {
-        appendUsageLedger({
-          idempotencyKey: `${resolvedJobId}#${runSeq}`,
-          jobId: resolvedJobId,
-          runSeq,
-          harness: targetHarness,
-          preset: presetDef.id,
-          model: ledgerModel,
-          thinking: actualThinking || resolvedThinking,
-          freshInputTokens: runFreshInput,
-          cacheReadTokens: runCacheRead,
-          cacheWriteTokens: runCacheWrite,
-          outputTokens: runOutput,
-          costUsd: Number(runCostUsd.toFixed(6)),
-          durationMs: Math.max(0, Math.round(performance.now() - runStartPerf)),
-        });
+        appendUsageLedger(
+          buildUsageLedgerEntry({
+            idempotencyKey: `${resolvedJobId}#${runSeq}`,
+            jobId: resolvedJobId,
+            runSeq,
+            action,
+            preset: presetDef.id,
+            taskKind: presetDef.allowWrite ? 'execute' : 'review',
+            rawMode: 'worker',
+            sessionMode: 'resumable',
+            source: 'cli',
+            harness: targetHarness,
+            provider: ledgerProvider,
+            requestedModel: resolvedModel,
+            model: ledgerModel,
+            thinking: actualThinking || resolvedThinking,
+            status: finalStatus,
+            ok: finalOk,
+            turns: runTurns,
+            freshInputTokens: runFreshInput,
+            cacheReadTokens: runCacheRead,
+            cacheWriteTokens: runCacheWrite,
+            outputTokens: runOutput,
+            reasoningTokens: runReasoningTokens,
+            costUsd: runCostReported ? Number(runCostUsd.toFixed(6)) : null,
+            costReported: runCostReported,
+            isFreeModel,
+            usageQuality:
+              finalStatus === 'timeout' || finalStatus === 'aborted'
+                ? runTurns > 0 || runOutput > 0 || runFreshInput > 0
+                  ? 'partial'
+                  : 'unknown'
+                : 'complete',
+            durationMs: Math.max(0, Math.round(performance.now() - runStartPerf)),
+          })
+        );
       } catch {
         // ignore ledger failure
       }

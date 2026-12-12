@@ -1,6 +1,6 @@
 # Agy Relay
 
-![Version](https://img.shields.io/badge/version-0.4.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.6.0-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Runtime](https://img.shields.io/badge/node.js-22%2B-brightgreen) ![Dependencies](https://img.shields.io/badge/npm%20dependencies-0-brightgreen)
 
 Multi-harness (**Pi** + **OpenCode** + **ZCode**) model manager & Worker telemetry Sidecar panel, resumable containerized external Worker runtime, host-side localhost HTTP MCP bridge, clean-room read-only adversarial reviewer, and closed-book benchmark runner for **Google Antigravity** — with **zero external npm dependencies**.
 
@@ -45,10 +45,10 @@ Multi-harness (**Pi** + **OpenCode** + **ZCode**) model manager & Worker telemet
 
 ### 5. 3-Tab Sidecar Telemetry Panel / 三标签实时遥测侧栏
 
-Zero-CDN Sidecar UI (**Workers** · **Models & Runtimes** · **Usage**) in Antigravity's auxiliary pane:
-- Header pills for `pi`, `oc`, `zc`, and local `Magpie` gateway.
-- Harness filters (`All` / `Pi` / `OpenCode` / `ZCode` / `Free`) + live search + CLI login hint badges (`authHint`).
-- Request-sequence-guarded async detail/usage loaders, strict boolean `force` validation on `/api/workers/close`, and visibility-gated polling.
+Zero-CDN Sidecar UI (**Models** · **Workers** · **Usage**) in Antigravity's auxiliary pane:
+- **Models**: single unified Default Model fallback selector, compact environment health menu, harness filters (`All` / `Pi` / `OpenCode` / `ZCode` / `Free`), live search, mirror/muted-provider folding, and per-model minimal-token Ping.
+- **Workers**: unified live monitor for all task workers (`Review` · `Execute` · `Bench`), showing real-time turns, route identity, relative age, event stream, diff, and 2-step Stop/Close lifecycle controls.
+- **Usage**: durable all-mode ledger (`review` / `execute` / `bench` / `ping`) with route-level multi-channel disambiguation, explicit billing semantics (metered / plan / free / unreported), 4-kind filter pills, and recent runs feed.
 
 ---
 

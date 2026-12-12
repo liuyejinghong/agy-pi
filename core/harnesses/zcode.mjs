@@ -1049,6 +1049,14 @@ export function parseZCodeEvent(event) {
     const reasoning = Number(usage.reasoningTokens || 0);
     const contextUsed = Number(proj.contextUsed || input + cacheRead + cacheWrite || 0);
     const modelRequestCount = Number(usage.modelRequestCount || proj.turnCount || 1);
+    const rawCost =
+      typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)
+        ? usage.costUsd
+        : typeof event.costUsd === 'number' && Number.isFinite(event.costUsd)
+          ? event.costUsd
+          : typeof usage.cost?.total === 'number' && Number.isFinite(usage.cost.total)
+            ? usage.cost.total
+            : null;
     return {
       kind: 'result',
       sessionId,
@@ -1064,7 +1072,8 @@ export function parseZCodeEvent(event) {
         contextUsed,
         contextWindow: typeof proj.contextWindow === 'number' ? proj.contextWindow : null,
       },
-      costUsd: 0,
+      costUsd: rawCost,
+      costReported: rawCost !== null,
     };
   }
 

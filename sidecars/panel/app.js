@@ -84,6 +84,7 @@
   const VENDOR_LABEL = {
     bigmodel: 'BigModel',
     zai: 'Z.ai',
+    zcode: 'ZCode',
     openrouter: 'OpenRouter',
     anthropic: 'Anthropic',
     openai: 'OpenAI',
@@ -179,9 +180,61 @@
   }
 
   function formatUsd(val) {
+    if (val === null || val === undefined || val === '') return t('costUnknown');
     const n = Number(val);
-    if (!Number.isFinite(n)) return '$0.00';
+    if (!Number.isFinite(n)) return t('costUnknown');
     return `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`;
+  }
+
+  function formatRouteSubtitle(item) {
+    const harness = item?.harness || 'pi';
+    const hLabel = HARNESS_LABEL[harness] || 'Pi';
+    const provider = item?.provider || '';
+    const channel = item?.channel || '';
+
+    if (harness === 'pi' && provider === 'magpie') {
+      const ch = channel && channel !== 'magpie' ? humanizeChannel(channel) : '';
+      return ch ? `${hLabel} · Magpie / ${ch}` : `${hLabel} · Magpie`;
+    }
+    if (harness === 'zcode') {
+      const raw = provider || channel || '';
+      const ch = humanizeChannel(raw);
+      return ch && ch.toLowerCase() !== 'zcode' ? `${hLabel} · ${ch}` : hLabel;
+    }
+    if (harness === 'opencode') {
+      const ch = humanizeChannel(provider || channel || '');
+      return ch && ch.toLowerCase() !== 'opencode' ? `${hLabel} · ${ch}` : hLabel;
+    }
+    const ch = humanizeChannel(provider || channel || '');
+    return ch && ch.toLowerCase() !== hLabel.toLowerCase() ? `${hLabel} · ${ch}` : hLabel;
+  }
+
+  function formatBillingCost(item) {
+    if (!item || typeof item !== 'object') return t('costUnknown');
+    const billingType = item.billingType || 'unknown';
+    const costVal = item.costUsd;
+    if (billingType === 'subscription' && (costVal === null || costVal === undefined || Number(costVal) === 0)) {
+      return t('costPlan');
+    }
+    if (billingType === 'free' && (costVal === null || costVal === undefined || Number(costVal) === 0)) {
+      return t('free');
+    }
+    if (costVal !== null && costVal !== undefined && Number.isFinite(Number(costVal))) {
+      return formatUsd(costVal);
+    }
+    return t('costUnknown');
+  }
+
+  function formatTaskKindLabel(item) {
+    const kind = item?.taskKind || 'execute';
+    if (kind === 'review') return t('kindReview');
+    if (kind === 'bench') {
+      if (item?.benchKind === 'edit') return t('kindBenchEdit');
+      if (item?.benchKind === 'review') return t('kindBenchReview');
+      return t('kindBench');
+    }
+    if (kind === 'ping') return t('kindPing');
+    return t('kindExecute');
   }
 
   function formatPct(rate) {
@@ -250,6 +303,9 @@
     detailTab: 'events', // 'events' | 'diff' | 'info'
     usage: null,
     usageDays: 7,
+    usageKind: 'all', // 'all' | 'review' | 'execute' | 'bench' | 'ping'
+    usageLoadedKey: null,
+    usageError: null,
     loading: true,
     refreshing: false,
     mutating: false,
@@ -575,11 +631,29 @@
         return;
       }
 
+      const prevRunningIds = new Set(
+        ui.workers.filter((w) => w.effectiveStatus === 'running').map((w) => w.jobId)
+      );
       const changed = !checkEtag || payload.etag !== ui.workersEtag;
       ui.workers = Array.isArray(payload.jobs) ? payload.jobs : [];
       ui.workerSummary = payload.summary || ui.workerSummary;
       ui.workersEtag = payload.etag || null;
       ui.workersStatTag = payload.statTag || null;
+
+      // Auto-refresh Usage whenever any previously running worker transitions to finished
+      const nextRunningIds = new Set(
+        ui.workers.filter((w) => w.effectiveStatus === 'running').map((w) => w.jobId)
+      );
+      let anyFinished = false;
+      for (const id of prevRunningIds) {
+        if (!nextRunningIds.has(id)) {
+          anyFinished = true;
+          break;
+        }
+      }
+      if (anyFinished && (ui.activeTab === 'usage' || ui.usage)) {
+        loadUsage({ silent: true });
+      }
 
       // Smart first-load default: open Workers if no saved tab and any worker is running
       let autoSwitchedToWorkers = false;
@@ -644,21 +718,36 @@
   async function loadUsage({ silent = false } = {}) {
     const reqSeq = ++ui.usageReqSeq;
     const requestedDays = ui.usageDays;
+    const requestedKind = ui.usageKind || 'all';
+    const reqKey = `${requestedDays}:${requestedKind}`;
     try {
-      const resp = await apiFetch(`/api/usage?days=${requestedDays}`, { method: 'GET' });
+      const qs = new URLSearchParams({
+        days: String(requestedDays),
+        kind: requestedKind,
+        limit: '10',
+      }).toString();
+      const resp = await apiFetch(`/api/usage?${qs}`, { method: 'GET' });
       const payload = await resp.json();
       if (!resp.ok || payload?.ok === false) {
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
-      if (reqSeq !== ui.usageReqSeq || ui.usageDays !== requestedDays) return;
+      if (reqSeq !== ui.usageReqSeq || ui.usageDays !== requestedDays || ui.usageKind !== requestedKind) {
+        return;
+      }
       ui.usage = payload;
+      ui.usageLoadedKey = reqKey;
+      ui.usageError = null;
       if (ui.activeTab === 'usage') {
         requestRender({ fromPoll: false });
       }
     } catch (err) {
       if (reqSeq !== ui.usageReqSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      ui.usageError = msg;
+      if (ui.activeTab === 'usage') {
+        requestRender({ fromPoll: false });
+      }
       if (!silent) {
-        const msg = err instanceof Error ? err.message : String(err);
         showToast(t('statusError', { error: msg }), 'err');
       }
     }
@@ -735,7 +824,10 @@
       if (!resp.ok || !res?.ok) {
         throw new Error(res?.error || `HTTP ${resp.status}`);
       }
-      const inputTokens = Number(res.freshInputTokens || 0) + Number(res.cacheReadTokens || 0);
+      const inputTokens =
+        Number(res.freshInputTokens || 0) +
+        Number(res.cacheReadTokens || 0) +
+        Number(res.cacheWriteTokens || 0);
       const outputTokens = Number(res.outputTokens || 0);
       const totalTokens = Number(res.totalTokens ?? inputTokens + outputTokens);
       const sec = res.durationMs != null ? (Number(res.durationMs) / 1000).toFixed(1) : '—';
@@ -746,7 +838,7 @@
         outputTokens,
         totalTokens,
         thinking: res.thinking || 'min',
-        costUsd: res.costUsd ?? 0,
+        costUsd: res.costReported ? res.costUsd ?? 0 : null,
         at: Date.now(),
       };
       if (!quietToast) {
@@ -756,10 +848,13 @@
             thinking: res.thinking || 'min',
             sec,
             tokens: totalTokens,
-            cost: formatUsd(res.costUsd),
+            cost: res.costReported ? formatUsd(res.costUsd) : t('costUnknown'),
           }),
           'ok'
         );
+      }
+      if (ui.usage) {
+        loadUsage({ silent: true });
       }
       requestRender({ fromPoll: false });
       return true;
@@ -949,8 +1044,7 @@
   // ---------- Tab 1: Models ----------
   function renderAssignmentsBar(enabledModels) {
     if (!ui.data) return '';
-    const defaultId = ui.data?.defaultReviewer || '';
-    const workerId = ui.data?.defaultWorker || '';
+    const defaultId = ui.data?.defaultReviewer || ui.data?.defaultWorker || '';
 
     const nameCounts = new Map();
     for (const m of enabledModels) {
@@ -961,7 +1055,7 @@
     const optionLabel = (m) => {
       const n = displayName(m);
       if ((nameCounts.get(n) || 0) > 1) {
-        return `${n} — ${HARNESS_LABEL[m.harness] || 'Pi'}`;
+        return `${n} · ${formatRouteSubtitle(m)}`;
       }
       return n;
     };
@@ -980,26 +1074,18 @@
       return opts.join('');
     };
 
-    const disabledAttr = ui.mutating || (enabledModels.length === 0 && !defaultId && !workerId) ? 'disabled' : '';
+    const disabledAttr = ui.mutating || (enabledModels.length === 0 && !defaultId) ? 'disabled' : '';
 
     return `
       <section class="assign" aria-label="${esc(t('assignTitle'))}">
-        <label class="assign-label" for="assign-reviewer">${esc(t('assignReviewer'))}</label>
+        <label class="assign-label" for="assign-default">${esc(t('assignDefault'))}</label>
         <select
-          id="assign-reviewer"
+          id="assign-default"
           class="select"
-          data-action="assign-reviewer"
-          data-focus-key="assign-reviewer"
+          data-action="assign-default"
+          data-focus-key="assign-default"
           ${disabledAttr}
         >${buildOptions(defaultId)}</select>
-        <label class="assign-label" for="assign-worker">${esc(t('assignWorker'))}</label>
-        <select
-          id="assign-worker"
-          class="select"
-          data-action="assign-worker"
-          data-focus-key="assign-worker"
-          ${disabledAttr}
-        >${buildOptions(workerId)}</select>
       </section>
     `;
   }
@@ -1170,13 +1256,11 @@
       return `<div class="empty-card">${esc(t('emptyNoEnabled'))}</div>`;
     }
 
-    const defaultId = ui.data?.defaultReviewer || null;
-    const workerId = ui.data?.defaultWorker || null;
+    const defaultId = ui.data?.defaultReviewer || ui.data?.defaultWorker || null;
 
     const cardsHtml = enabledModels
       .map((m) => {
         const isDefault = m.id === defaultId || Boolean(m.isDefault);
-        const isWorker = m.id === workerId || Boolean(m.isDefaultWorker);
         const expanded = ui.expandedModelId === m.id;
         const pingInfo = ui.pingResults[m.id];
         const isTesting = pingInfo?.status === 'testing';
@@ -1271,8 +1355,7 @@
             <span class="mcard-dot dot ${dotClass}" ${dotTitle ? `title="${esc(dotTitle)}"` : ''} aria-hidden="true"></span>
             <button type="button" class="mcard-name" data-action="toggle-expand" data-id="${esc(m.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
               <span class="name" title="${esc(m.id)}">${esc(displayName(m))}</span>
-              ${isDefault ? `<span class="mark" title="${esc(t('markReviewerTitle'))}">${esc(t('markReviewer'))}</span>` : ''}
-              ${isWorker ? `<span class="mark" title="${esc(t('markWorkerTitle'))}">${esc(t('markWorker'))}</span>` : ''}
+              ${isDefault ? `<span class="mark" title="${esc(t('markDefaultTitle'))}">${esc(t('markDefault'))}</span>` : ''}
             </button>
             <div class="mcard-ctl">
               <button
@@ -1852,6 +1935,7 @@
         <div class="wbar-counts tabular-nums">
           <span class="wbar-count"><span class="dot dot-pulse" aria-hidden="true"></span>${esc(s.running || 0)} ${esc(t('runningLabel'))}</span>
           <span class="wbar-count"><span class="dot dot-ok" aria-hidden="true"></span>${esc(s.idle || 0)} ${esc(t('idleLabel'))}</span>
+          ${s.stopped ? `<span class="wbar-count"><span class="dot dot-muted" aria-hidden="true"></span>${esc(s.stopped)} ${esc(t('stoppedLabel'))}</span>` : ''}
           ${s.failed ? `<span class="wbar-count"><span class="dot dot-err" aria-hidden="true"></span>${esc(s.failed)} ${esc(t('failedLabel'))}</span>` : ''}
         </div>
         <label class="wbar-check">
@@ -1873,20 +1957,28 @@
     const cards = ui.workers
       .map((job) => {
         const tel = job.telemetry || {};
+        const runTel = job.runTelemetry || tel;
         const isSelected = ui.selectedJobId === job.jobId;
-        const statusLabel = t(`status_${job.effectiveStatus}`);
+        const isOneshot = job.sessionMode === 'oneshot' || (job.effectiveStatus === 'idle' && !job.sessionExists);
+        const statusKey =
+          job.effectiveStatus === 'idle' && isOneshot ? 'status_completed' : `status_${job.effectiveStatus}`;
+        const statusLabel = t(statusKey);
         const modelLabel = job.model ? displayModelById(job.model) : '—';
-        const runTurns = tel.runTurns ?? tel.turns ?? 0;
-        const turnsText = tel.maxTurns
-          ? t('turnsMeta', { run: runTurns, max: tel.maxTurns })
+        const routeSub = formatRouteSubtitle(job);
+        const kindLabel = formatTaskKindLabel(job);
+        const runTurns = runTel.turns ?? tel.runTurns ?? tel.turns ?? 0;
+        const maxTurns = runTel.maxTurns ?? tel.maxTurns ?? null;
+        const turnsText = maxTurns
+          ? t('turnsMeta', { run: runTurns, max: maxTurns })
           : `${runTurns} ${t('metricTurns')}`;
 
         const metaHtmlParts = [
+          `<span class="wkind-tag">${esc(kindLabel)}</span>`,
           esc(modelLabel),
-          esc(job.preset || 'worker'),
+          esc(routeSub),
           `<span class="tabular-nums">${esc(turnsText)}</span>`,
         ];
-        const metaPlainParts = [modelLabel, job.preset || 'worker', turnsText];
+        const metaPlainParts = [kindLabel, modelLabel, routeSub, turnsText];
 
         if (job.diffSummary?.filesChanged) {
           const diffStr = `${t('filesMeta', { n: job.diffSummary.filesChanged })} +${job.diffSummary.insertions || 0} -${job.diffSummary.deletions || 0}`;
@@ -1894,7 +1986,15 @@
           metaPlainParts.push(diffStr);
         }
 
-        const costStr = formatUsd(tel.costUsd);
+        const runCostVal = runTel.costReported === false ? null : runTel.costUsd ?? tel.costUsd;
+        const isZcodeSub =
+          job.harness === 'zcode' &&
+          typeof job.provider === 'string' &&
+          (job.provider.startsWith('account:bigmodel-') || job.provider.startsWith('account:zai-'));
+        const costStr = formatBillingCost({
+          costUsd: runCostVal,
+          billingType: isZcodeSub ? 'subscription' : runCostVal != null ? 'metered' : 'unknown',
+        });
         metaHtmlParts.push(`<span class="tabular-nums">${esc(costStr)}</span>`);
         metaPlainParts.push(costStr);
 
@@ -1960,6 +2060,9 @@
   // ---------- Tab 3: Usage ----------
   function renderUsageTab() {
     const u = ui.usage;
+    const expectedKey = `${ui.usageDays}:${ui.usageKind}`;
+    const isStaleMismatch = Boolean(u && ui.usageLoadedKey && ui.usageLoadedKey !== expectedKey);
+
     const head = `
       <div class="usage-head">
         <span class="sec-h">${esc(t('usageTitle'))}</span>
@@ -1986,28 +2089,70 @@
       return `
         <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
           ${head}
-          <div class="empty-card">${esc(t('loading'))}</div>
+          ${ui.usageError ? `<div class="usage-stale">${esc(t('usageLoadFailed'))}</div>` : `<div class="empty-card">${esc(t('loading'))}</div>`}
         </div>
       `;
     }
 
     const totals = u.totals || {};
+    const costDisplay =
+      totals.costKnownRuns > 0 || !totals.hasIncompleteCost
+        ? formatUsd(totals.costUsd || 0)
+        : totals.subscriptionRuns > 0 && totals.costUnknownRuns === 0
+          ? t('costPlan')
+          : t('costUnknown');
+
     const kpis = `
       <div class="kpis tabular-nums">
         <div class="kpi"><div class="kpi-label">${esc(t('usageRuns'))}</div><div class="kpi-val">${esc(totals.runs || 0)}</div></div>
-        <div class="kpi"><div class="kpi-label">${esc(t('usageCost'))}</div><div class="kpi-val">${esc(formatUsd(totals.costUsd))}</div></div>
+        <div class="kpi">
+          <div class="kpi-label">${esc(t('usageCost'))}</div>
+          <div class="kpi-val">${esc(costDisplay)}</div>
+          ${totals.hasIncompleteCost ? `<div class="kpi-sub" title="${esc(t('costIncompleteHint'))}">${esc(t('costIncompleteHint'))}</div>` : ''}
+        </div>
         <div class="kpi"><div class="kpi-label">${esc(t('usageCache'))}</div><div class="kpi-val">${esc(formatPct(totals.cacheHitRate))}</div></div>
         <div class="kpi"><div class="kpi-label">${esc(t('usageOutput'))}</div><div class="kpi-val">${esc(formatContextK(totals.outputTokens))}</div></div>
       </div>
     `;
 
+    const byKind = Array.isArray(u.byKind) ? u.byKind : [];
+    const kindCountMap = new Map(byKind.map((k) => [k.kind, k.runs || 0]));
+    const allCount = byKind.reduce((acc, k) => acc + (k.runs || 0), 0);
+    const kindTabs = [
+      { id: 'all', label: t('kindAll'), count: allCount },
+      { id: 'review', label: t('kindReview'), count: kindCountMap.get('review') || 0 },
+      { id: 'execute', label: t('kindExecute'), count: kindCountMap.get('execute') || 0 },
+      { id: 'bench', label: t('kindBench'), count: kindCountMap.get('bench') || 0 },
+      { id: 'ping', label: t('kindPing'), count: kindCountMap.get('ping') || 0 },
+    ];
+
+    const kindBar = `
+      <div class="ukind-bar" role="group" aria-label="${esc(t('usageTitle'))}">
+        ${kindTabs
+          .map((kt) => {
+            const active = ui.usageKind === kt.id;
+            return `<button type="button" class="ukind-pill ${active ? 'is-active' : ''}" aria-pressed="${active ? 'true' : 'false'}" data-action="usage-kind" data-kind="${esc(kt.id)}">${esc(kt.label)} ${esc(kt.count)}</button>`;
+          })
+          .join('')}
+      </div>
+    `;
+
+    const staleBanner =
+      ui.usageError || isStaleMismatch
+        ? `<div class="usage-stale">${esc(ui.usageError ? t('usageLoadFailed') : t('loading'))}</div>`
+        : '';
+
     const rows = Array.isArray(u.byModel) ? u.byModel : [];
+    const recent = Array.isArray(u.recentRuns) ? u.recentRuns : [];
+
     if (rows.length === 0) {
       return `
         <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
           ${head}
+          ${staleBanner}
           ${kpis}
-          <div class="empty-card">${esc(t('usageEmpty'))}</div>
+          ${kindBar}
+          <div class="empty-card">${esc(ui.usageKind === 'all' ? t('usageEmpty') : t('usageRecentEmpty'))}</div>
         </div>
       `;
     }
@@ -2015,13 +2160,20 @@
     const tableRows = rows
       .map((r) => {
         const label = displayModelById(r.model);
+        const routeSub = formatRouteSubtitle(r);
+        const costStr = formatBillingCost(r);
         return `
           <tr>
-            <td title="${esc(r.model)}">${esc(label)}</td>
+            <td title="${esc(r.model)}">
+              <div class="umodel-cell">
+                <span class="umodel-name">${esc(label)}</span>
+                <span class="umodel-sub">${esc(routeSub)}</span>
+              </div>
+            </td>
             <td>${esc(r.runs)}</td>
             <td>${esc(formatPct(r.cacheHitRate))}</td>
             <td>${esc(formatContextK(r.outputTokens))}</td>
-            <td>${esc(formatUsd(r.costUsd))}</td>
+            <td title="${r.hasIncompleteCost ? esc(t('costIncompleteHint')) : ''}">${esc(costStr)}</td>
           </tr>
         `;
       })
@@ -2030,23 +2182,67 @@
     const listRows = rows
       .map((r) => {
         const label = displayModelById(r.model);
+        const routeSub = formatRouteSubtitle(r);
+        const costStr = formatBillingCost(r);
         const meta = `${r.runs} ${t('runsUnit')} · ${t('colCache')} ${formatPct(r.cacheHitRate)} · ${t('colOut')} ${formatContextK(r.outputTokens)}`;
         return `
           <div class="ulist-row">
             <div class="ulist-top">
               <span class="ulist-name" title="${esc(r.model)}">${esc(label)}</span>
-              <span class="ulist-cost tabular-nums">${esc(formatUsd(r.costUsd))}</span>
+              <span class="ulist-cost tabular-nums">${esc(costStr)}</span>
             </div>
+            <div class="umodel-sub">${esc(routeSub)}</div>
             <div class="ulist-meta tabular-nums">${esc(meta)}</div>
           </div>
         `;
       })
       .join('');
 
+    const recentHtml =
+      recent.length > 0
+        ? `
+          <div class="usage-subhead">${esc(t('usageRecent'))}</div>
+          <div class="urecent-wrap">
+            <div class="urecent-list">
+              ${recent
+                .map((run) => {
+                  const timeStr = formatRelativeTime(run.ts) || formatClock(run.ts);
+                  const kindStr = formatTaskKindLabel(run);
+                  const modelStr = displayModelById(run.model);
+                  const routeStr = formatRouteSubtitle(run);
+                  const costStr = formatBillingCost(run);
+                  const durStr = formatDuration(run.durationMs);
+                  const stKey = `runStatus_${run.status || 'unknown'}`;
+                  const showErrStatus =
+                    run.status && run.status !== 'success' && run.status !== 'unknown';
+                  const subParts = [routeStr];
+                  if (durStr !== '—') subParts.push(durStr);
+                  if (run.outputTokens > 0) subParts.push(`${formatContextK(run.outputTokens)} out`);
+                  if (showErrStatus) subParts.push(t(stKey));
+                  return `
+                    <div class="urecent-row">
+                      <div class="urecent-top">
+                        <span class="urecent-time" title="${esc(run.ts)}">${esc(timeStr)}</span>
+                        <span class="wkind-tag">${esc(kindStr)}</span>
+                        <span class="urecent-model" title="${esc(run.model)}">${esc(modelStr)}</span>
+                        <span class="urecent-cost">${esc(costStr)}</span>
+                      </div>
+                      <div class="urecent-sub ${showErrStatus ? 'meta-err' : ''}">${esc(subParts.join(' · '))}</div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        `
+        : '';
+
     return `
       <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage" class="sec">
         ${head}
+        ${staleBanner}
         ${kpis}
+        ${kindBar}
         <div class="usage-subhead">${esc(t('usageByModel'))}</div>
         <div class="utable-wrap">
           <table class="utable tabular-nums">
@@ -2070,6 +2266,7 @@
           </table>
           <div class="ulist">${listRows}</div>
         </div>
+        ${recentHtml}
       </div>
     `;
   }
@@ -2458,6 +2655,18 @@
       const days = Number(btn.getAttribute('data-days')) || 7;
       if (days !== ui.usageDays) {
         ui.usageDays = days;
+        ui.usageError = null;
+        renderPreservingFocus();
+        loadUsage();
+      }
+      return;
+    }
+
+    if (action === 'usage-kind') {
+      const kind = btn.getAttribute('data-kind') || 'all';
+      if (kind !== ui.usageKind) {
+        ui.usageKind = kind;
+        ui.usageError = null;
         renderPreservingFocus();
         loadUsage();
       }
@@ -2468,6 +2677,16 @@
     const el = e.target.closest('[data-action]');
     if (!el) return;
     const action = el.getAttribute('data-action');
+
+    if (action === 'assign-default') {
+      const modelId = el.value;
+      if (!modelId) return;
+      mutateProfile(
+        { action: 'setUnifiedDefault', modelId },
+        t('statusSavedUnifiedDefault', { name: displayModelById(modelId) })
+      );
+      return;
+    }
 
     if (action === 'assign-reviewer') {
       const modelId = el.value;
@@ -2580,12 +2799,14 @@
   window.addEventListener('focus', () => {
     loadState({ force: false, silent: true });
     loadWorkers({ silent: true, checkEtag: true });
+    if (ui.activeTab === 'usage') loadUsage({ silent: true });
   });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       loadState({ force: false, silent: true });
       loadWorkers({ silent: true, checkEtag: true });
+      if (ui.activeTab === 'usage') loadUsage({ silent: true });
     } else {
       clearPollTimer();
     }

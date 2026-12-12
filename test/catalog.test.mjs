@@ -381,6 +381,15 @@ describe('core/catalog.mjs', () => {
       'Plan',
       'Code',
     ]);
+
+    // setUnifiedDefault updates both defaultReviewer and defaultWorker together
+    snap = applyProfileAction({
+      action: 'setUnifiedDefault',
+      modelId: 'channel-b/model-long',
+    });
+    assert.equal(snap.defaultReviewer, 'channel-b/model-long');
+    assert.equal(snap.defaultWorker, 'channel-b/model-long');
+    assert.equal(snap.models.find((m) => m.id === 'channel-b/model-long').enabled, true);
   });
 
   it('annotates cross-harness gateway mirrors, reflexive loops, and native proxies while keeping CLI resolution intact', () => {

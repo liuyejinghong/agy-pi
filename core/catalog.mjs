@@ -1052,6 +1052,17 @@ export function applyProfileAction(payload) {
         break;
       }
 
+      case 'setUnifiedDefault': {
+        if (!catalogModel) {
+          throw new Error(`Unknown model: ${modelId}`);
+        }
+        const entry = ensureEntry();
+        entry.enabled = true;
+        next.defaultReviewer = resolvedId;
+        next.defaultWorker = resolvedId;
+        break;
+      }
+
       case 'setDefaultWorker': {
         if (!catalogModel) {
           throw new Error(`Unknown model: ${modelId}`);

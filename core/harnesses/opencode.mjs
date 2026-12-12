@@ -814,7 +814,8 @@ export function parseOpenCodeEvent(event) {
     const cacheWrite = Number(tokens.cache?.write || 0);
     const visibleOut = Number(tokens.output || 0);
     const reasoningOut = Number(tokens.reasoning || 0);
-    const costUsd = typeof part.cost === 'number' && Number.isFinite(part.cost) ? part.cost : 0;
+    const hasCost = typeof part.cost === 'number' && Number.isFinite(part.cost);
+    const costUsd = hasCost ? part.cost : null;
     const reason = typeof part.reason === 'string' ? part.reason : 'stop';
     return {
       kind: 'turn_end',
@@ -828,6 +829,7 @@ export function parseOpenCodeEvent(event) {
         reasoning: reasoningOut,
       },
       costUsd,
+      costReported: hasCost,
     };
   }
 

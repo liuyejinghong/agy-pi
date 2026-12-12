@@ -190,6 +190,52 @@ describe('sidecars/panel v0.5 UI contracts', () => {
     assert.ok(appSrc.includes('isSelectFocused'), 'app.js should defer background renders while select is focused');
     assert.ok(appSrc.includes('formatRelativeTime'), 'app.js should define formatRelativeTime for worker cards');
     assert.ok(appSrc.includes("t('orphanedHint')"), 'app.js should surface orphanedHint alert for orphaned workers');
+    assert.ok(appSrc.includes('assign-default'), 'app.js should render single unified default model select');
+    assert.ok(appSrc.includes('setUnifiedDefault'), 'app.js should dispatch setUnifiedDefault profile action');
+    assert.ok(appSrc.includes('usage-kind'), 'app.js should render 4-kind usage filter pills');
+    assert.ok(appSrc.includes('formatRouteSubtitle'), 'app.js should format route subtitles for multi-channel disambiguation');
+    assert.ok(appSrc.includes('formatBillingCost'), 'app.js should distinguish metered, plan, free, and unknown costs');
+  });
+
+  it('formatRouteSubtitle and formatBillingCost disambiguate same-name routes and billing modes cleanly', () => {
+    const appSrc = readFileSync(join(PANEL_DIR, 'app.js'), 'utf8');
+    const channelBlock = appSrc.match(
+      /const HARNESS_LABEL = [\s\S]*?function displayName\(m\) \{[\s\S]*?\n  \}/
+    );
+    const billingBlock = appSrc.match(
+      /function formatUsd\(val\) \{[\s\S]*?function formatTaskKindLabel\(item\) \{[\s\S]*?\n  \}/
+    );
+    assert.ok(channelBlock && billingBlock, 'Could not locate routing/billing helpers in app.js');
+
+    const { api } = loadI18nSandbox('zh');
+    const sandbox = { t: (k, v) => api.t(k, v) };
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${channelBlock[0]}\n${billingBlock[0]}\nthis.helpers = { formatRouteSubtitle, formatBillingCost, formatTaskKindLabel };`,
+      sandbox
+    );
+    const { formatRouteSubtitle, formatBillingCost, formatTaskKindLabel } = sandbox.helpers;
+
+    assert.equal(
+      formatRouteSubtitle({ harness: 'pi', provider: 'magpie', channel: 'zcode' }),
+      'Pi · Magpie / ZCode'
+    );
+    assert.equal(
+      formatRouteSubtitle({ harness: 'zcode', provider: 'account:bigmodel-individual-coding-plan' }),
+      'ZCode · BigModel 套餐'
+    );
+    assert.equal(formatBillingCost({ billingType: 'subscription', costUsd: null }), '套餐');
+    assert.equal(formatBillingCost({ billingType: 'free', costUsd: 0 }), '免费');
+    assert.equal(formatBillingCost({ billingType: 'unknown', costUsd: null }), '—');
+    assert.equal(formatBillingCost({ billingType: 'metered', costUsd: 31.21 }), '$31.21');
+    assert.equal(formatTaskKindLabel({ taskKind: 'review' }), '审查');
+    assert.equal(formatTaskKindLabel({ taskKind: 'execute' }), '执行');
+    assert.equal(formatTaskKindLabel({ taskKind: 'bench', benchKind: 'edit' }), '评测·编辑');
+
+    api.setLang('en');
+    assert.equal(formatBillingCost({ billingType: 'subscription', costUsd: null }), 'Plan');
+    assert.equal(formatBillingCost({ billingType: 'free', costUsd: 0 }), 'Free');
+    assert.equal(formatTaskKindLabel({ taskKind: 'execute' }), 'Execute');
   });
 
   it('formatRelativeTime renders localized relative ages cleanly', () => {

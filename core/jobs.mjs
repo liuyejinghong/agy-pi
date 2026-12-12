@@ -24,6 +24,14 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { resolveConfigDir } from './catalog.mjs';
+import {
+  buildModelGroupKey,
+  inferModelIdentity,
+  mapRawModeToTaskKind,
+  normalizeUsageLedgerEntry,
+  TASK_KINDS,
+  toRecentRunDto,
+} from './usage.mjs';
 
 const JOB_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 const DEFAULT_GC_TTL_HOURS = 24;
@@ -85,6 +93,9 @@ export function resolveZCodeDbPath(jobDir) {
 }
 
 function inspectJobSession(jobDir, meta, state) {
+  if (state?.sessionMode === 'oneshot' || meta?.sessionMode === 'oneshot') {
+    return { sessionExists: false, sessionBytes: 0 };
+  }
   const harness = state?.harness || meta?.harness || 'pi';
   if (harness === 'opencode' || harness === 'zcode') {
     const dbPath =
@@ -121,11 +132,12 @@ function inspectJobSession(jobDir, meta, state) {
   }
 }
 
-export function generateJobId(now = new Date()) {
+export function generateJobId(now = new Date(), { prefix = 'w' } = {}) {
+  const safePrefix = typeof prefix === 'string' && /^[a-z]$/.test(prefix) ? prefix : 'w';
   const pad = (n) => String(n).padStart(2, '0');
   const ymd = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
   const hms = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  return `w-${ymd}-${hms}-${randomBytes(3).toString('hex')}`;
+  return `${safePrefix}-${ymd}-${hms}-${randomBytes(3).toString('hex')}`;
 }
 
 export function safeRealpath(targetPath) {
@@ -1076,6 +1088,25 @@ function enqueuePendingLedger(entry, pendingDir = resolvePendingLedgerDir()) {
   }
 }
 
+function readPendingEntryStrict(fullPath) {
+  let raw;
+  try {
+    raw = readFileSync(fullPath, 'utf8');
+  } catch (err) {
+    // Transient read failure (e.g. ENOENT race or IO error) — never delete the file
+    return { status: 'io_error', error: err };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { status: 'corrupt' };
+    }
+    return { status: 'ok', entry: parsed };
+  } catch {
+    return { status: 'corrupt' };
+  }
+}
+
 export function replayPendingUsageLedger({
   ledgerPath = resolveUsageLedgerPath(),
   pendingDir = resolvePendingLedgerDir(),
@@ -1101,22 +1132,22 @@ export function replayPendingUsageLedger({
   try {
     for (const file of files) {
       const fullPath = join(pendingDir, file);
-      const pending = readJsonSafe(fullPath);
-      if (!pending || typeof pending !== 'object') {
+      const readRes = readPendingEntryStrict(fullPath);
+      if (readRes.status !== 'ok') {
+        continue;
+      }
+      try {
+        if (appendUsageLedgerUnlocked(readRes.entry, ledgerPath)) {
+          replayed += 1;
+        }
+        // Only remove pending file after append (or idempotent dedup) succeeded
         try {
           unlinkSync(fullPath);
         } catch {
           // ignore
         }
-        continue;
-      }
-      if (appendUsageLedgerUnlocked(pending, ledgerPath)) {
-        replayed += 1;
-      }
-      try {
-        unlinkSync(fullPath);
       } catch {
-        // ignore
+        // Write failed — keep pending file for subsequent retry
       }
     }
   } finally {
@@ -1153,21 +1184,29 @@ export function appendUsageLedger(
       try {
         for (const file of readdirSync(pendingDir).filter((f) => f.endsWith('.json'))) {
           const fullPath = join(pendingDir, file);
-          const pending = readJsonSafe(fullPath);
-          if (pending && typeof pending === 'object') {
-            appendUsageLedgerUnlocked(pending, ledgerPath);
-          }
+          const readRes = readPendingEntryStrict(fullPath);
+          if (readRes.status !== 'ok') continue;
           try {
-            unlinkSync(fullPath);
+            appendUsageLedgerUnlocked(readRes.entry, ledgerPath);
+            try {
+              unlinkSync(fullPath);
+            } catch {
+              // ignore
+            }
           } catch {
-            // ignore
+            // Keep pending file if ledger append failed
           }
         }
       } catch {
         // ignore replay errors
       }
     }
-    return appendUsageLedgerUnlocked(stamped, ledgerPath);
+    try {
+      return appendUsageLedgerUnlocked(stamped, ledgerPath);
+    } catch {
+      enqueuePendingLedger(stamped, pendingDir);
+      return false;
+    }
   } finally {
     ledgerLock.release();
   }
@@ -1287,14 +1326,32 @@ export function listJobs({
     sigParts.push(`${jobId}:${effectiveStatus}:${stateSig}`);
 
     const { sessionExists, sessionBytes } = inspectJobSession(jobDir, meta, state);
+    const jobHarness = state.harness || meta.harness || 'pi';
+    const jobProvider = state.provider || meta.provider || 'magpie';
+    const jobModel = state.model || meta.model || null;
+    const identity = inferModelIdentity({
+      model: jobModel || 'unknown',
+      harness: jobHarness,
+      provider: jobProvider,
+      channel: state.channel || meta.channel || null,
+    });
+    const sessionMode = state.sessionMode || meta.sessionMode || 'resumable';
+    const rawMode = state.rawMode || meta.rawMode || (sessionMode === 'oneshot' ? 'review' : 'worker');
+    const taskKind =
+      state.taskKind || meta.taskKind || mapRawModeToTaskKind(rawMode, state);
 
     jobs.push({
       jobId,
       title: state.title || meta.title || jobId,
-      harness: state.harness || meta.harness || 'pi',
-      provider: state.provider || meta.provider || 'magpie',
+      taskKind,
+      rawMode,
+      sessionMode,
+      benchKind: state.benchKind || meta.benchKind || null,
+      harness: identity.harness,
+      provider: identity.provider,
+      channel: identity.channel,
       preset: state.preset || meta.preset || 'worker',
-      model: state.model || meta.model || null,
+      model: jobModel,
       thinking: state.thinking || meta.thinking || null,
       cwd: state.cwd || meta.cwd || null,
       status: state.status,
@@ -1306,7 +1363,9 @@ export function listJobs({
       closedAt: state.closedAt || null,
       sessionExists,
       sessionBytes,
+      currentActivity: state.currentActivity || null,
       telemetry: state.telemetry || {},
+      runTelemetry: state.runTelemetry || null,
       alert: state.alert || null,
       verification: state.verification || null,
       diffSummary: state.diffSummary || null,
@@ -1326,6 +1385,8 @@ export function listJobs({
     total: jobs.length,
     running: jobs.filter((j) => j.effectiveStatus === 'running').length,
     idle: jobs.filter((j) => j.effectiveStatus === 'idle' || j.effectiveStatus === 'completed').length,
+    completed: jobs.filter((j) => j.effectiveStatus === 'completed').length,
+    stopped: jobs.filter((j) => j.effectiveStatus === 'stopped').length,
     failed: jobs.filter((j) => j.effectiveStatus === 'failed' || j.effectiveStatus === 'orphaned').length,
     closed: jobs.filter((j) => j.effectiveStatus === 'closed').length,
   };
@@ -1389,7 +1450,14 @@ export function readJobDetail(jobId, { tailEvents = 40 } = {}) {
   }
   const lockData = readJsonSafe(join(jobDir, 'lock'));
   const effectiveStatus = computeEffectiveStatus(state, lockData);
-  const diff = readJsonSafe(join(jobDir, 'diff.json'), null);
+  const rawDiff = readJsonSafe(join(jobDir, 'diff.json'), null);
+  const diff =
+    rawDiff &&
+    rawDiff.runSeq != null &&
+    state.runSeq != null &&
+    rawDiff.runSeq !== state.runSeq
+      ? null
+      : rawDiff;
 
   const { sessionExists, sessionBytes } = inspectJobSession(jobDir, meta, state);
 
@@ -1763,7 +1831,13 @@ export function maybeRunLazyGc({
   return gcJobs({ ttlHours, maxBytes });
 }
 
-export function queryUsageSummary({ days = 7, ledgerPath = resolveUsageLedgerPath() } = {}) {
+export function queryUsageSummary({
+  days = 7,
+  kind = 'all',
+  includePing = true,
+  limit = 10,
+  ledgerPath = resolveUsageLedgerPath(),
+} = {}) {
   // Replay any pending usage records queued during lock contention
   if (ledgerPath === resolveUsageLedgerPath()) {
     try {
@@ -1772,84 +1846,160 @@ export function queryUsageSummary({ days = 7, ledgerPath = resolveUsageLedgerPat
       // ignore replay error on read path
     }
   }
+  const normalizedKind =
+    typeof kind === 'string' && TASK_KINDS.includes(kind.trim().toLowerCase())
+      ? kind.trim().toLowerCase()
+      : 'all';
+  const clampedLimit = Math.max(0, Math.min(30, Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 10));
   const cutoffMs = days > 0 ? Date.now() - days * 86400 * 1000 : 0;
+
   const totals = {
     runs: 0,
     costUsd: 0,
+    costKnownRuns: 0,
+    costUnknownRuns: 0,
+    subscriptionRuns: 0,
+    freeRuns: 0,
+    hasIncompleteCost: false,
     freshInputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     outputTokens: 0,
+    reasoningTokens: 0,
     durationMs: 0,
     cacheHitRate: null,
+    statusCounts: {
+      success: 0,
+      failed: 0,
+      timeout: 0,
+      aborted: 0,
+      cutoff: 0,
+      unknown: 0,
+    },
   };
+  const byKindMap = new Map(
+    TASK_KINDS.map((k) => [k, { kind: k, runs: 0, costUsd: 0, outputTokens: 0 }])
+  );
   const byModelMap = new Map();
   const byDayMap = new Map();
+  const matchedRuns = [];
+  const seenKeys = new Set();
 
   if (existsSync(ledgerPath)) {
     const raw = readFileSync(ledgerPath, 'utf8');
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      let entry;
+      let parsed;
       try {
-        entry = JSON.parse(trimmed);
+        parsed = JSON.parse(trimmed);
       } catch {
         continue;
       }
-      const tsMs = Date.parse(entry.ts || '');
-      if (cutoffMs > 0 && Number.isFinite(tsMs) && tsMs < cutoffMs) {
+      const norm = normalizeUsageLedgerEntry(parsed);
+      if (!norm) continue;
+      if (cutoffMs > 0 && norm.tsMs < cutoffMs) {
         continue;
       }
+      if (norm.idempotencyKey) {
+        if (seenKeys.has(norm.idempotencyKey)) continue;
+        seenKeys.add(norm.idempotencyKey);
+      }
 
-      const fresh = Number(entry.freshInputTokens || 0);
-      const cacheRead = Number(entry.cacheReadTokens || 0);
-      const cacheWrite = Number(entry.cacheWriteTokens || 0);
-      const output = Number(entry.outputTokens || 0);
-      const cost = Number(entry.costUsd || 0);
-      const dur = Number(entry.durationMs || 0);
+      // Always populate window-wide byKind counts so users can switch filter pills freely
+      if (byKindMap.has(norm.taskKind)) {
+        const kb = byKindMap.get(norm.taskKind);
+        kb.runs += 1;
+        if (norm.costUsd !== null) kb.costUsd += norm.costUsd;
+        kb.outputTokens += norm.outputTokens;
+      }
+
+      if (!includePing && norm.taskKind === 'ping') continue;
+      if (normalizedKind !== 'all' && norm.taskKind !== normalizedKind) continue;
+
+      matchedRuns.push(norm);
 
       totals.runs += 1;
-      totals.costUsd += cost;
-      totals.freshInputTokens += fresh;
-      totals.cacheReadTokens += cacheRead;
-      totals.cacheWriteTokens += cacheWrite;
-      totals.outputTokens += output;
-      totals.durationMs += dur;
+      if (norm.costUsd !== null) {
+        totals.costUsd += norm.costUsd;
+        totals.costKnownRuns += 1;
+      } else if (norm.billingType === 'subscription') {
+        totals.subscriptionRuns += 1;
+      } else {
+        totals.costUnknownRuns += 1;
+      }
+      if (norm.billingType === 'free') {
+        totals.freeRuns += 1;
+      }
+      totals.freshInputTokens += norm.freshInputTokens;
+      totals.cacheReadTokens += norm.cacheReadTokens;
+      totals.cacheWriteTokens += norm.cacheWriteTokens;
+      totals.outputTokens += norm.outputTokens;
+      totals.reasoningTokens += norm.reasoningTokens;
+      totals.durationMs += norm.durationMs;
+      if (Object.prototype.hasOwnProperty.call(totals.statusCounts, norm.status)) {
+        totals.statusCounts[norm.status] += 1;
+      } else {
+        totals.statusCounts.unknown += 1;
+      }
 
-      const modelId = entry.model || 'unknown';
-      if (!byModelMap.has(modelId)) {
-        byModelMap.set(modelId, {
-          model: modelId,
+      const groupKey = buildModelGroupKey(norm);
+      if (!byModelMap.has(groupKey)) {
+        byModelMap.set(groupKey, {
+          model: norm.model,
+          harness: norm.harness,
+          provider: norm.provider,
+          channel: norm.channel,
+          identitySource: norm.identitySource,
+          billingType: norm.billingType,
+          costSource: norm.costSource,
           runs: 0,
           costUsd: 0,
+          costKnownRuns: 0,
+          costUnknownRuns: 0,
+          subscriptionRuns: 0,
+          freeRuns: 0,
           freshInputTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
           outputTokens: 0,
+          reasoningTokens: 0,
           durationMs: 0,
         });
       }
-      const m = byModelMap.get(modelId);
+      const m = byModelMap.get(groupKey);
       m.runs += 1;
-      m.costUsd += cost;
-      m.freshInputTokens += fresh;
-      m.cacheReadTokens += cacheRead;
-      m.cacheWriteTokens += cacheWrite;
-      m.outputTokens += output;
-      m.durationMs += dur;
+      if (norm.identitySource === 'explicit') m.identitySource = 'explicit';
+      if (norm.costUsd !== null) {
+        m.costUsd += norm.costUsd;
+        m.costKnownRuns += 1;
+      } else if (norm.billingType === 'subscription') {
+        m.subscriptionRuns += 1;
+      } else {
+        m.costUnknownRuns += 1;
+      }
+      if (norm.billingType === 'free') m.freeRuns += 1;
+      if (m.billingType !== norm.billingType && m.runs > 1) {
+        if (m.costKnownRuns > 0 && m.costUsd > 0) m.billingType = 'metered';
+        else if (m.subscriptionRuns === m.runs) m.billingType = 'subscription';
+        else if (m.freeRuns === m.runs) m.billingType = 'free';
+        else m.billingType = 'unknown';
+      }
+      m.freshInputTokens += norm.freshInputTokens;
+      m.cacheReadTokens += norm.cacheReadTokens;
+      m.cacheWriteTokens += norm.cacheWriteTokens;
+      m.outputTokens += norm.outputTokens;
+      m.reasoningTokens += norm.reasoningTokens;
+      m.durationMs += norm.durationMs;
 
-      const dayKey =
-        typeof entry.ts === 'string' && entry.ts.length >= 10
-          ? entry.ts.slice(0, 10)
-          : 'unknown';
+      const dayKey = norm.ts.length >= 10 ? norm.ts.slice(0, 10) : 'unknown';
       if (!byDayMap.has(dayKey)) {
         byDayMap.set(dayKey, { day: dayKey, runs: 0, costUsd: 0, outputTokens: 0 });
       }
       const d = byDayMap.get(dayKey);
       d.runs += 1;
-      d.costUsd += cost;
-      d.outputTokens += output;
+      if (norm.costUsd !== null) d.costUsd += norm.costUsd;
+      d.outputTokens += norm.outputTokens;
     }
   }
 
@@ -1859,19 +2009,53 @@ export function queryUsageSummary({ days = 7, ledgerPath = resolveUsageLedgerPat
   };
 
   totals.costUsd = Number(totals.costUsd.toFixed(6));
+  totals.hasIncompleteCost = totals.costUnknownRuns > 0 || totals.subscriptionRuns > 0;
   totals.cacheHitRate = calcCacheRate(totals.freshInputTokens, totals.cacheReadTokens);
 
+  const byKind = Array.from(byKindMap.values()).map((kb) => ({
+    ...kb,
+    costUsd: Number(kb.costUsd.toFixed(6)),
+  }));
+
   const byModel = Array.from(byModelMap.values())
-    .map((m) => ({
-      ...m,
-      costUsd: Number(m.costUsd.toFixed(6)),
-      cacheHitRate: calcCacheRate(m.freshInputTokens, m.cacheReadTokens),
-    }))
-    .sort((a, b) => b.costUsd - a.costUsd || b.runs - a.runs);
+    .map((m) => {
+      const hasKnownCost = m.costKnownRuns > 0;
+      const resolvedBilling =
+        m.subscriptionRuns === m.runs
+          ? 'subscription'
+          : m.freeRuns === m.runs
+            ? 'free'
+            : hasKnownCost && m.costUsd > 0
+              ? 'metered'
+              : m.billingType;
+      return {
+        ...m,
+        billingType: resolvedBilling,
+        costUsd: hasKnownCost ? Number(m.costUsd.toFixed(6)) : null,
+        hasIncompleteCost: m.costUnknownRuns > 0 || (m.subscriptionRuns > 0 && hasKnownCost),
+        cacheHitRate: calcCacheRate(m.freshInputTokens, m.cacheReadTokens),
+      };
+    })
+    .sort((a, b) => (b.costUsd ?? -1) - (a.costUsd ?? -1) || b.runs - a.runs);
 
   const byDay = Array.from(byDayMap.values())
     .map((d) => ({ ...d, costUsd: Number(d.costUsd.toFixed(6)) }))
     .sort((a, b) => a.day.localeCompare(b.day));
 
-  return { days, totals, byModel, byDay };
+  const recentRuns = matchedRuns
+    .sort((a, b) => b.tsMs - a.tsMs)
+    .slice(0, clampedLimit)
+    .map(toRecentRunDto);
+
+  return {
+    days,
+    kind: normalizedKind,
+    includePing: Boolean(includePing),
+    totals,
+    byKind,
+    byModel,
+    byDay,
+    recentRuns,
+    generatedAt: new Date().toISOString(),
+  };
 }

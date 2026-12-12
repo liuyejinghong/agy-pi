@@ -67,7 +67,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 /* ---------- Shared surfaces & icon buttons ---------- */
-.assign, .mcard, .drawer, .wcard, .kpi, .utable-wrap {
+.assign, .mcard, .drawer, .wcard, .kpi, .utable-wrap, .urecent-wrap {
   border: 1px solid var(--line-strong);
   border-radius: var(--r-md);
   background: var(--surface);
@@ -828,6 +828,19 @@ button, input, select { font: inherit; color: inherit; }
   pointer-events: none;
 }
 
+.wkind-tag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  vertical-align: 1px;
+}
+
 .wcard-alert {
   grid-area: alert;
   margin-top: var(--s1);
@@ -926,11 +939,42 @@ button, input, select { font: inherit; color: inherit; }
 /* ---------- Usage tab ---------- */
 .usage-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s2); }
 .usage-subhead { font-size: var(--fs-1); font-weight: 600; color: var(--fg-2); padding: 0 2px; }
+.usage-stale {
+  padding: 5px var(--s2);
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: var(--fs-1);
+}
 .kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); }
 .kpi { padding: var(--s2) var(--s3); overflow: clip; }
 .kpi-label { font-size: var(--fs-1); color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kpi-val { margin-top: 2px; font-size: var(--fs-kpi); font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.utable-wrap { overflow: clip; }
+.kpi-sub { margin-top: 2px; font-size: 10px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.ukind-bar { display: flex; flex-wrap: wrap; gap: var(--s1); }
+.ukind-pill {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--fs-1);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ukind-pill:hover { color: var(--fg); background: var(--hover); }
+.ukind-pill.is-active, .ukind-pill[aria-pressed="true"] {
+  background: var(--surface-2);
+  color: var(--fg);
+  font-weight: 600;
+  border-color: var(--line-strong);
+}
+
+.utable-wrap, .urecent-wrap { overflow: clip; }
 
 .utable {
   width: 100%;
@@ -941,21 +985,26 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 .utable col.c-name { width: auto; }
-.utable col.c-num { width: 56px; }
-.utable col.c-cost { width: 72px; }
+.utable col.c-num { width: 54px; }
+.utable col.c-cost { width: 70px; }
 
 .utable th, .utable td {
-  padding: 6px var(--s2);
+  padding: 7px var(--s2);
   border-bottom: 1px solid var(--line);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: right;
+  vertical-align: middle;
 }
 
 .utable th:first-child, .utable td:first-child { text-align: left; }
 .utable th { color: var(--fg-2); font-weight: 500; background: var(--bg); }
 .utable tbody tr:last-child td { border-bottom: none; }
+
+.umodel-cell { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.umodel-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--fg); }
+.umodel-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--fg-2); }
 
 .ulist { display: flex; flex-direction: column; }
 .ulist-row { display: flex; flex-direction: column; gap: 2px; padding: 7px var(--s3); border-bottom: 1px solid var(--line); }
@@ -964,6 +1013,15 @@ button, input, select { font: inherit; color: inherit; }
 .ulist-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-2); font-weight: 500; color: var(--fg); }
 .ulist-cost { font-size: var(--fs-2); font-weight: 500; color: var(--fg); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .ulist-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-1); color: var(--fg-2); font-variant-numeric: tabular-nums; }
+
+.urecent-list { display: flex; flex-direction: column; }
+.urecent-row { display: flex; flex-direction: column; gap: 2px; padding: 7px var(--s3); border-bottom: 1px solid var(--line); }
+.urecent-row:last-child { border-bottom: none; }
+.urecent-top { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: baseline; gap: 6px; }
+.urecent-time { font-family: var(--mono); font-size: var(--fs-1); color: var(--fg-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.urecent-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-1); font-weight: 500; color: var(--fg); }
+.urecent-cost { font-size: var(--fs-1); font-weight: 500; color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.urecent-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
 
 /* ---------- Pointer & container queries ---------- */
 @media (hover: hover) {
@@ -997,7 +1055,9 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 @container panel (min-width: 560px) {
-  .assign { grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); gap: var(--s2); }
+  .assign { grid-template-columns: auto minmax(0, 1fr); gap: var(--s2); }
+  .utable col.c-num { width: 60px; }
+  .utable col.c-cost { width: 78px; }
 }
 
 /* ---------- Motion ---------- */

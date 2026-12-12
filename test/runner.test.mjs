@@ -1078,4 +1078,76 @@ describe('core/runner.mjs', () => {
     assert.equal(out.failedModels[0].model, 'channel-a/fail-model');
     assert.match(out.failedModels[0].error, /simulated provider failure/);
   });
+
+  it('records runner review/ping usage to ledger and creates live oneshot observation only for non-ping runs', async () => {
+    const { listJobs, queryUsageSummary } = await import('../core/jobs.mjs');
+    const isolatedCfg = join(rootDir, 'cfg-runner-obs');
+    mkdirSync(isolatedCfg, { recursive: true });
+    writeFileSync(
+      join(isolatedCfg, 'profiles.json'),
+      JSON.stringify({
+        defaultReviewer: 'channel-a/model-pro',
+        models: { 'channel-a/model-pro': { enabled: true, thinking: 'high', roles: [] } },
+      })
+    );
+    const prevCfg = process.env.AGY_PI_CONFIG_DIR;
+    process.env.AGY_PI_CONFIG_DIR = isolatedCfg;
+    try {
+      const tmpRoot = join(rootDir, 'runs-obs-test');
+      const rev = await runPiTask({
+        mode: 'review',
+        modelId: 'channel-a/model-pro',
+        prompt: 'Inspect module',
+        cwd: rootDir,
+        tmpRoot,
+      });
+      assert.equal(rev.ok, true);
+
+      const ping = await runPiTask({
+        mode: 'ping',
+        modelId: 'channel-a/model-pro',
+        tmpRoot,
+        source: 'panel',
+      });
+      assert.equal(ping.ok, true);
+
+      // Workers list shows the oneshot review observation (r-*) and excludes ping
+      const listed = listJobs({ includeClosed: true });
+      assert.equal(listed.jobs.length, 1);
+      assert.ok(listed.jobs[0].jobId.startsWith('r-'));
+      assert.equal(listed.jobs[0].taskKind, 'review');
+      assert.equal(listed.jobs[0].sessionMode, 'oneshot');
+      assert.equal(listed.jobs[0].effectiveStatus, 'completed');
+
+      // Usage ledger recorded both review and ping with accurate taskKinds
+      const usage = queryUsageSummary({ days: 7 });
+      assert.equal(usage.totals.runs, 2);
+      const revKind = usage.byKind.find((k) => k.kind === 'review');
+      const pingKind = usage.byKind.find((k) => k.kind === 'ping');
+      assert.equal(revKind.runs, 1);
+      assert.equal(pingKind.runs, 1);
+    } finally {
+      process.env.AGY_PI_CONFIG_DIR = prevCfg;
+    }
+  });
+
+  it('stops dispatching remaining bench matrix models when aborted', async () => {
+    const taskDir = join(rootDir, 'bench-abort-dir');
+    mkdirSync(taskDir, { recursive: true });
+    writeFileSync(join(taskDir, 'x.txt'), 'hi\n');
+    const tmpRoot = join(rootDir, 'runs-bench-abort');
+    const ac = new AbortController();
+    ac.abort();
+
+    const results = await runBenchMatrix({
+      taskDir,
+      benchKind: 'review',
+      modelIds: ['channel-a/model-pro', 'channel-b/model-long'],
+      concurrency: 1,
+      prompt: 'Check',
+      tmpRoot,
+      abortSignal: ac.signal,
+    });
+    assert.equal(results.length, 0);
+  });
 });

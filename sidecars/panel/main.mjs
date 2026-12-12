@@ -110,6 +110,7 @@ app.api(
         harness,
         modelId,
         timeoutSec: 45,
+        source: 'panel',
       });
       if (res && res.ok === false) {
         return {
@@ -122,8 +123,9 @@ app.api(
       }
       const freshInputTokens = Number(res?.freshInputTokens || 0);
       const cacheReadTokens = Number(res?.cacheReadTokens || 0);
+      const cacheWriteTokens = Number(res?.cacheWriteTokens || 0);
       const outputTokens = Number(res?.outputTokens || 0);
-      const totalTokens = freshInputTokens + cacheReadTokens + outputTokens;
+      const totalTokens = freshInputTokens + cacheReadTokens + cacheWriteTokens + outputTokens;
       return {
         ok: true,
         harness: res?.harness || harness || null,
@@ -132,15 +134,32 @@ app.api(
         durationMs: res?.durationMs ?? null,
         freshInputTokens,
         cacheReadTokens,
+        cacheWriteTokens,
         outputTokens,
         totalTokens,
-        costUsd: res?.costUsd ?? 0,
+        costUsd: res?.costReported ? res.costUsd ?? 0 : null,
+        costReported: Boolean(res?.costReported),
         reply: res?.finalText ?? res?.reply ?? res?.text ?? '',
       };
     } catch (err) {
+      const partial = err?.result;
+      const fresh = Number(partial?.freshInputTokens || 0);
+      const cacheRead = Number(partial?.cacheReadTokens || 0);
+      const cacheWrite = Number(partial?.cacheWriteTokens || 0);
+      const output = Number(partial?.outputTokens || 0);
+      const totalTokens = fresh + cacheRead + cacheWrite + output;
       return {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
+        ...(partial
+          ? {
+              harness: partial.harness || null,
+              model: partial.model || null,
+              durationMs: partial.durationMs ?? null,
+              totalTokens,
+              costUsd: partial.costReported ? partial.costUsd ?? 0 : null,
+            }
+          : {}),
       };
     }
   },
@@ -239,7 +258,12 @@ app.api(
     try {
       const days = Number(data?.days);
       const validDays = Number.isFinite(days) && days > 0 ? Math.min(365, days) : 7;
-      return { ok: true, ...queryUsageSummary({ days: validDays }) };
+      const rawKind = typeof data?.kind === 'string' ? data.kind.trim().toLowerCase() : 'all';
+      const kind = ['all', 'review', 'execute', 'bench', 'ping'].includes(rawKind) ? rawKind : 'all';
+      const includePing = data?.includePing !== '0' && data?.includePing !== 'false';
+      const rawLimit = Number(data?.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit >= 0 ? Math.min(30, Math.floor(rawLimit)) : 10;
+      return { ok: true, ...queryUsageSummary({ days: validDays, kind, includePing, limit }) };
     } catch (err) {
       return {
         ok: false,
