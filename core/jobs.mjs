@@ -92,11 +92,26 @@ export function resolveZCodeDbPath(jobDir) {
   return join(jobDir, 'runtime', 'zcode.sqlite');
 }
 
+export function resolveCodexHomeRuntimeDir(jobDir) {
+  return join(jobDir, 'runtime', 'codex-home');
+}
+
 function inspectJobSession(jobDir, meta, state) {
   if (state?.sessionMode === 'oneshot' || meta?.sessionMode === 'oneshot') {
     return { sessionExists: false, sessionBytes: 0 };
   }
   const harness = state?.harness || meta?.harness || 'pi';
+  if (harness === 'codex') {
+    const codexHome = resolveCodexHomeRuntimeDir(jobDir);
+    const hasSessionId = Boolean(state?.codexSessionId || meta?.codexSessionId);
+    const sessionsDir = join(codexHome, 'sessions');
+    const stateDb = join(codexHome, 'state_5.sqlite');
+    const hasFiles = existsSync(sessionsDir) || existsSync(stateDb);
+    return {
+      sessionExists: Boolean(hasSessionId && hasFiles),
+      sessionBytes: existsSync(codexHome) ? getDirSizeBytes(codexHome) : 0,
+    };
+  }
   if (harness === 'opencode' || harness === 'zcode') {
     const dbPath =
       harness === 'zcode' ? resolveZCodeDbPath(jobDir) : resolveOpenCodeDbPath(jobDir);
@@ -202,6 +217,44 @@ export function safeUnlinkUnderBase(trustedBaseDir, relPath) {
       bytes: leafStat.isSymbolicLink() ? 0 : leafStat.size,
       error: null,
     };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { removed: false, bytes: 0, error: null };
+    }
+    return { removed: false, bytes: 0, error: err?.code || String(err) };
+  }
+}
+
+export function safeRemoveDirUnderBase(trustedBaseDir, relPath) {
+  const baseReal = safeRealpath(trustedBaseDir);
+  const parts = String(relPath || '')
+    .split(/[/\\]+/)
+    .filter((p) => p && p !== '.');
+  if (parts.length === 0 || parts.some((p) => p === '..')) {
+    return { removed: false, bytes: 0, error: 'invalid_relative_path' };
+  }
+
+  let cur = baseReal;
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = join(cur, parts[i]);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { removed: false, bytes: 0, error: null };
+      }
+      return { removed: false, bytes: 0, error: err?.code || String(err) };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { removed: false, bytes: 0, error: `unsafe_dir:${parts.slice(0, i + 1).join('/')}` };
+    }
+  }
+
+  try {
+    const bytes = getDirSizeBytes(cur);
+    rmSync(cur, { recursive: true, force: true });
+    return { removed: true, bytes, error: null };
   } catch (err) {
     if (err?.code === 'ENOENT') {
       return { removed: false, bytes: 0, error: null };
@@ -1572,6 +1625,8 @@ export const EPHEMERAL_SECRET_REL_PATHS = [
   'runtime/agent/models.json',
   'runtime/opencode.json',
   'runtime/zcode-home/.zcode/v2/provider_config.json',
+  'runtime/codex-home/auth.json',
+  'runtime/codex-home/config.toml',
 ];
 
 function sleepSync(ms) {
@@ -1641,6 +1696,12 @@ export function closeJob(jobId, { force = false } = {}) {
       if (res.error) {
         cleanupErrors.push({ path: relPath, error: res.error });
       }
+    }
+
+    const codexCleanup = safeRemoveDirUnderBase(jobDir, 'runtime/codex-home');
+    reclaimedBytes += codexCleanup.bytes;
+    if (codexCleanup.error) {
+      cleanupErrors.push({ path: 'runtime/codex-home', error: codexCleanup.error });
     }
 
     const latest = readJsonSafe(statePath, state);

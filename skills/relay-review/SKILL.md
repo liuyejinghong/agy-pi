@@ -1,11 +1,11 @@
 ---
 name: relay-review
-description: Run clean-room read-only adversarial reviews and closed-book multi-model benchmarks across Pi, OpenCode, and ZCode harnesses via the local Agy Relay CLI (`~/.gemini/config/plugins/agy-relay/bin/agy-relay.mjs`).
+description: Run clean-room read-only adversarial reviews and closed-book multi-model benchmarks across Pi, OpenCode, ZCode, and Codex harnesses via the local Agy Relay CLI (`~/.gemini/config/plugins/agy-relay/bin/agy-relay.mjs`).
 ---
 
 # Agy Relay Review & Benchmark Skill
 
-Use `~/.gemini/config/plugins/agy-relay/bin/agy-relay.mjs` to invoke external **Pi** (local Magpie or native logged-in providers), **OpenCode** (`--harness opencode` / `oc:<provider>/<model>`), or **ZCode** (`--harness zcode` / `zc:<provider>/<model>`) models with isolated config and strictly read-only tools (`read,grep,find,ls`).
+Use `~/.gemini/config/plugins/agy-relay/bin/agy-relay.mjs` to invoke external **Pi** (local Magpie or native logged-in providers), **OpenCode** (`--harness opencode` / `oc:<provider>/<model>`), **ZCode** (`--harness zcode` / `zc:<provider>/<model>`), or **Codex** (`--harness codex` / `cx:<provider>/<model>`) models with isolated config and strictly read-only tools (`read,grep,find,ls`).
 
 > Isolation scope: daily `review` isolates harness config/env and restricts tools to read-only with `sandbox=none` (it does **not** restrict readable filesystem paths or freeze a mutable worktree). Use `exec --sandbox seatbelt` when OS-level default-deny-write filesystem/network isolation is required.
 

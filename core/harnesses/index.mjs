@@ -1,21 +1,22 @@
 /**
- * Unified Multi-Harness Adapter Registry (pi, opencode, zcode).
+ * Unified Multi-Harness Adapter Registry (pi, opencode, zcode, codex).
  *
  * Architectural boundary:
  * - Supervisor (`runner.mjs`, `worker.mjs`, `jobs.mjs`, `mcp-bridge.mjs`) solely owns
  *   locks, Seatbelt policy construction, process-tree governance, verification, write
  *   whitelists, completion state machine, and usage ledger.
- * - Harness adapters (`pi.mjs`, `opencode.mjs`, `zcode.mjs`) solely own installation
- *   detection, catalog discovery, model ID parsing, runtime config/env/argv projection,
- *   stream event decoding, and session inspection.
+ * - Harness adapters (`pi.mjs`, `opencode.mjs`, `zcode.mjs`, `codex.mjs`) solely own
+ *   installation detection, catalog discovery, model ID parsing, runtime config/env/argv
+ *   projection, stream event decoding, and session inspection.
  */
 
-export const HARNESS_NAMES = Object.freeze(['pi', 'opencode', 'zcode']);
+export const HARNESS_NAMES = Object.freeze(['pi', 'opencode', 'zcode', 'codex']);
 
 export const HARNESS_PREFIXES = Object.freeze({
   pi: '',
   opencode: 'oc:',
   zcode: 'zc:',
+  codex: 'cx:',
 });
 
 export function normalizeHarnessName(raw) {
@@ -23,6 +24,7 @@ export function normalizeHarnessName(raw) {
   const lower = raw.trim().toLowerCase();
   if (lower === 'oc') return 'opencode';
   if (lower === 'zc') return 'zcode';
+  if (lower === 'cx') return 'codex';
   if (!HARNESS_NAMES.includes(lower)) {
     throw new Error(`Invalid harness "${raw}". Expected one of: ${HARNESS_NAMES.join(', ')}.`);
   }
@@ -33,6 +35,7 @@ export function detectHarnessPrefix(modelId) {
   if (typeof modelId !== 'string') return null;
   if (modelId.startsWith(HARNESS_PREFIXES.opencode)) return 'opencode';
   if (modelId.startsWith(HARNESS_PREFIXES.zcode)) return 'zcode';
+  if (modelId.startsWith(HARNESS_PREFIXES.codex)) return 'codex';
   return null;
 }
 
@@ -73,5 +76,6 @@ export function parseEndpointPort(urlStr, fallbackPort = null) {
 export function formatHarnessShortBadge(harness) {
   if (harness === 'opencode') return 'oc';
   if (harness === 'zcode') return 'zc';
+  if (harness === 'codex') return 'cx';
   return 'pi';
 }

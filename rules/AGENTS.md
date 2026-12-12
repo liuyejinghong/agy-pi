@@ -5,7 +5,7 @@ When performing any of the following tasks, load the `relay-review` skill and in
 - **Independent adversarial plan review** for non-trivial architecture, migration, or multi-module plans.
 - **Breaking a 2-round bug loop** when two fix attempts have failed and a fresh read-only second opinion is needed.
 - **Post-gate high-risk code review** on security, concurrency, data-loss, or financial/state-integrity changes.
-- **Closed-book external model benchmarks** comparing enabled Pi / OpenCode / ZCode models on a controlled task directory.
+- **Closed-book external model benchmarks** comparing enabled Pi / OpenCode / ZCode / Codex models on a controlled task directory.
 
 Constraints:
 

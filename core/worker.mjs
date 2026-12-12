@@ -68,6 +68,10 @@ import {
   writePiSubagentsConfig,
 } from './harnesses/pi.mjs';
 import {
+  parseCodexEvent,
+  prepareCodexRuntime,
+} from './harnesses/codex.mjs';
+import {
   parseZCodeEvent,
   prepareZCodeRuntime,
   ZCODE_KEYRING_HOOK_PATH,
@@ -235,6 +239,8 @@ export async function runWorkerTask({
   let opencodeSessionPersisted = false;
   let zcodeSessionId = null;
   let zcodeSessionPersisted = false;
+  let codexSessionId = null;
+  let codexSessionPersisted = false;
 
   let runTurns = 0;
   let runFreshInput = 0;
@@ -340,6 +346,14 @@ export async function runWorkerTask({
         } catch {
           sessionValid = false;
         }
+      } else if (targetHarness === 'codex') {
+        codexSessionId = frozenMeta.codexSessionId || prevState.codexSessionId || null;
+        codexSessionPersisted = Boolean(codexSessionId);
+        const cxHome = join(runtimeDir, 'codex-home');
+        sessionValid = Boolean(
+          codexSessionId &&
+            (existsSync(join(cxHome, 'sessions')) || existsSync(join(cxHome, 'state_5.sqlite')))
+        );
       } else {
         sessionPath = resolveSessionPath(jobDir);
         try {
@@ -501,6 +515,12 @@ export async function runWorkerTask({
       if (!snapshot.zcode?.installed || !snapshot.zcode?.binary) {
         throw new Error(
           'ZCode runtime not found. Install /Applications/ZCode.app or set AGY_ZCODE_BIN.'
+        );
+      }
+    } else if (targetHarness === 'codex') {
+      if (!snapshot.codex?.installed || !snapshot.codex?.binary) {
+        throw new Error(
+          'Codex CLI not found. Install `@openai/codex` (`npm i -g @openai/codex`) or set AGY_CODEX_BIN.'
         );
       }
     } else {
@@ -818,6 +838,91 @@ export async function runWorkerTask({
         spawnCmd = SEATBELT_BIN;
         spawnArgs = ['-f', profilePath, zcRuntime.command, ...zcRuntime.args];
       }
+    } else if (targetHarness === 'codex') {
+      assertSafeDirectoryAncestors(jobDir, 'runtime/codex-home');
+      const baseEnv = buildScrubbedEnv(null, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        baseEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runtimeDir, 'bin');
+        mkdirSync(binDir, { recursive: true, mode: 0o700 });
+        const pyLink = join(binDir, 'python');
+        try {
+          rmSync(pyLink, { force: true });
+        } catch {
+          // ignore
+        }
+        symlinkSync(python3Path, pyLink);
+        baseEnv.PATH = baseEnv.PATH ? `${binDir}${delimiter}${baseEnv.PATH}` : binDir;
+      }
+
+      const cxRuntime = prepareCodexRuntime({
+        binary: snapshot.codex.binary,
+        runtimeDir,
+        execCwd: effectiveCwd,
+        targetProvider,
+        rawModelId,
+        authType: targetAuthType,
+        thinking: resolvedThinking,
+        mode: 'worker',
+        allowWrite: Boolean(presetDef.allowWrite),
+        noTools: presetDef.tools.length === 0,
+        subagents: effectiveSubagents,
+        bridge,
+        allowWeb: presetDef.allowWeb,
+        webMode: effectiveWeb,
+        allowContextFiles: Boolean(presetDef.allowContextFiles),
+        sandbox: effectiveSandbox,
+        resolvedSkillPaths,
+        systemPrompt: systemAppendix,
+        catalogModel,
+        baseUrl: effectiveBaseUrl,
+        baseEnv,
+        shouldStripProxy,
+        sessionId: action === 'resume' ? codexSessionId : null,
+        prompt: prompt.trim(),
+      });
+
+      spawnCmd = cxRuntime.command;
+      spawnArgs = cxRuntime.args;
+      spawnEnv = cxRuntime.env;
+
+      if (effectiveSandbox === 'seatbelt') {
+        const cxAllowReadFiles = [...effectiveAllowReadFiles, ...cxRuntime.allowReadFiles];
+        const cxAllowReadSubpaths = Array.isArray(cxRuntime.allowReadSubpaths)
+          ? cxRuntime.allowReadSubpaths
+          : [];
+        const allowedLocalPorts = [
+          ...(effectiveLocalPort ? [effectiveLocalPort] : []),
+          ...(bridge ? [bridge.port] : []),
+        ];
+        const profileText = buildSeatbeltProfile({
+          harness: 'codex',
+          denyRoots: effectiveDenyRoots,
+          allowReadFiles: cxAllowReadFiles,
+          allowReadSubpaths: cxAllowReadSubpaths,
+          extraRwSubpaths: [runtimeDir],
+          allowCwdWrite: Boolean(presetDef.allowWrite),
+          allowedLocalPorts,
+          allowRemoteNetwork: !isLocalTarget,
+          strictSockets: true,
+          execCwd: effectiveCwd,
+          runDir: runtimeDir,
+          piBinary: cxRuntime.command,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents: effectiveSubagents,
+        });
+        const profilePath = join(jobDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, cxRuntime.command, ...cxRuntime.args];
+      }
     } else {
       const authTypes = readPiAuthTypes(sourceAgentDir);
       const useOAuthSymlink =
@@ -1059,6 +1164,7 @@ export async function runWorkerTask({
       runSeq,
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
       ...(zcodeSessionId ? { zcodeSessionId } : {}),
+      ...(codexSessionId ? { codexSessionId } : {}),
       supervisorPid: process.pid,
       supervisorStartTime: jobLock.payload.startTime || getProcessStartTime(process.pid),
       childPid: null,
@@ -1106,6 +1212,9 @@ export async function runWorkerTask({
       }
       if (zcodeSessionId) {
         currentState.zcodeSessionId = zcodeSessionId;
+      }
+      if (codexSessionId) {
+        currentState.codexSessionId = codexSessionId;
       }
       try {
         writeJsonAtomic(statePath, currentState);
@@ -1246,6 +1355,21 @@ export async function runWorkerTask({
       if (!zcodeSessionPersisted && frozenMeta) {
         zcodeSessionPersisted = true;
         frozenMeta.zcodeSessionId = sid;
+        try {
+          writeJsonAtomic(metaPath, frozenMeta);
+        } catch {
+          // non-fatal
+        }
+      }
+    };
+
+    const persistCodexSessionId = (sid) => {
+      if (!sid) return;
+      codexSessionId = sid;
+      currentState.codexSessionId = sid;
+      if (!codexSessionPersisted && frozenMeta) {
+        codexSessionPersisted = true;
+        frozenMeta.codexSessionId = sid;
         try {
           writeJsonAtomic(metaPath, frozenMeta);
         } catch {
@@ -1531,6 +1655,125 @@ export async function runWorkerTask({
         } else if (parsed.kind === 'error') {
           if (parsed.observedProviderId) actualProvider = parsed.observedProviderId;
           if (parsed.observedModelId) actualModel = parsed.observedModelId;
+          eventError = parsed.message;
+          stopReason = 'error';
+          unresolvedError = true;
+        }
+        return;
+      }
+
+      if (targetHarness === 'codex') {
+        const parsed = parseCodexEvent(event);
+        if (!parsed) return;
+        if (parsed.kind === 'thread_start' && parsed.sessionId) {
+          persistCodexSessionId(parsed.sessionId);
+          return;
+        }
+        if (parsed.kind === 'turn_start') {
+          turnStartPerf = performance.now();
+          firstGenPerf = null;
+          ocStepTextParts = [];
+          currentState.currentActivity = `Turn ${Number(prevTel.turns || 0) + runTurns + 1} thinking...`;
+          flushState(false);
+        } else if (parsed.kind === 'reasoning' || parsed.kind === 'text') {
+          const now = performance.now();
+          if (ttftMs === null) {
+            ttftMs = Math.max(0, Math.round(now - turnStartPerf));
+          }
+          if (firstGenPerf === null) {
+            firstGenPerf = now;
+          }
+          if (parsed.kind === 'text' && parsed.text) {
+            const trimmedText = parsed.text.trim();
+            if (trimmedText) {
+              if (parsed.phase === 'final_answer' || !parsed.phase) {
+                ocStepTextParts = [trimmedText];
+                lastAssistantText = trimmedText;
+                finalText = trimmedText;
+              } else if (!finalText) {
+                finalText = trimmedText;
+              }
+            }
+          }
+        } else if (parsed.kind === 'activity') {
+          if (parsed.label) {
+            currentState.currentActivity = parsed.label;
+            flushState(false);
+          }
+        } else if (parsed.kind === 'tool_use') {
+          const toolName = parsed.toolName || 'tool';
+          const redactedArgs = redactText(JSON.stringify(redactObject(parsed.args || {})), 120);
+          currentState.currentActivity = `Running ${toolName}`;
+          appendJobEvent(jobDir, {
+            type: 'tool_end',
+            tool: toolName,
+            summary: redactedArgs,
+            isError: parsed.isError,
+          });
+          if (parsed.isError) {
+            consecutiveToolErrors += 1;
+            if (consecutiveToolErrors >= RETRY_ALERT_THRESHOLD) {
+              alertState = {
+                level: 'warn',
+                code: 'RETRY_LOOP',
+                message: `${consecutiveToolErrors} consecutive tool errors (last: ${toolName})`,
+              };
+            }
+          } else {
+            consecutiveToolErrors = 0;
+            if (alertState?.code === 'RETRY_LOOP') {
+              alertState = null;
+            }
+          }
+          flushState(true);
+        } else if (parsed.kind === 'turn_end') {
+          if (firstGenPerf !== null) {
+            const deltaSec = (performance.now() - firstGenPerf) / 1000;
+            if (deltaSec > 0) genDurationSec += deltaSec;
+            firstGenPerf = null;
+          }
+          runTurns += 1;
+          stopReason = parsed.stopReason || 'stop';
+          const u = parsed.usage;
+          if (u.contextUsed > runPeakContext) runPeakContext = u.contextUsed;
+          runFreshInput += u.input;
+          runCacheRead += u.cacheRead;
+          runCacheWrite += u.cacheWrite;
+          runOutput += u.output;
+          runReasoningTokens += u.reasoning || 0;
+          if (parsed.costReported && typeof parsed.costUsd === 'number') {
+            runCostReported = true;
+            runCostUsd += parsed.costUsd;
+          }
+          const stepText = ocStepTextParts.join('\n').trim();
+          if (stepText) {
+            lastAssistantText = stepText;
+            finalText = stepText;
+          }
+          if (stopReason === 'stop' || stopReason === 'end_turn') {
+            unresolvedError = false;
+          }
+          appendJobEvent(jobDir, {
+            type: 'turn_metrics',
+            turn: runTurns,
+            stopReason,
+            outputTokens: u.output,
+          });
+          flushState(true);
+          if (effectiveMaxTurns > 0 && runTurns >= effectiveMaxTurns && !maxTurnsReached) {
+            maxTurnsReached = true;
+            alertState = {
+              level: 'warn',
+              code: 'MAX_TURNS_REACHED',
+              message: `Reached max turns limit (${effectiveMaxTurns}).`,
+            };
+            appendJobEvent(jobDir, {
+              type: 'max_turns_cutoff',
+              maxTurns: effectiveMaxTurns,
+            });
+            terminateHarnessProcess();
+          }
+        } else if (parsed.kind === 'error') {
           eventError = parsed.message;
           stopReason = 'error';
           unresolvedError = true;
@@ -1936,6 +2179,7 @@ export async function runWorkerTask({
       actualThinking: actualThinking || resolvedThinking,
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
       ...(zcodeSessionId ? { zcodeSessionId } : {}),
+      ...(codexSessionId ? { codexSessionId } : {}),
       stopReason,
       maxTurnsReached,
       turns: runTurns,
@@ -2059,6 +2303,9 @@ export async function runWorkerTask({
             reasoningTokens: runReasoningTokens,
             costUsd: runCostReported ? Number(runCostUsd.toFixed(6)) : null,
             costReported: runCostReported,
+            ...(targetHarness === 'codex' && targetProvider === 'openai' && targetAuthType === 'oauth'
+              ? { billingType: 'subscription' }
+              : {}),
             isFreeModel,
             usageQuality:
               finalStatus === 'timeout' || finalStatus === 'aborted'

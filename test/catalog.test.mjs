@@ -113,6 +113,7 @@ describe('core/catalog.mjs', () => {
       AGY_PI_BIN: process.env.AGY_PI_BIN,
       AGY_OPENCODE_BIN: process.env.AGY_OPENCODE_BIN,
       AGY_ZCODE_BIN: process.env.AGY_ZCODE_BIN,
+      AGY_CODEX_BIN: process.env.AGY_CODEX_BIN,
     };
 
     rootDir = mkdtempSync(join(tmpdir(), 'agy-pi-catalog-test-'));
@@ -134,6 +135,7 @@ describe('core/catalog.mjs', () => {
     process.env.AGY_PI_BIN = fakeBin;
     process.env.AGY_OPENCODE_BIN = 'none';
     process.env.AGY_ZCODE_BIN = 'none';
+    process.env.AGY_CODEX_BIN = 'none';
   });
 
   afterEach(() => {
@@ -584,6 +586,7 @@ describe('core/catalog.mjs', () => {
 
   it('persists hiddenProviders via setProviderHidden and normalizes provider keys', () => {
     assert.equal(normalizeProviderKey('opencode/google'), 'opencode::google');
+    assert.equal(normalizeProviderKey('codex/openai'), 'codex::openai');
     assert.equal(
       normalizeProviderKey('zcode/account:bigmodel-team-coding-plan'),
       'zcode::account:bigmodel-team-coding-plan'

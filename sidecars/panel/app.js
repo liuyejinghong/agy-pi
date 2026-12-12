@@ -79,12 +79,14 @@
     pi: 'Pi',
     opencode: 'OpenCode',
     zcode: 'ZCode',
+    codex: 'Codex',
   };
 
   const VENDOR_LABEL = {
     bigmodel: 'BigModel',
     zai: 'Z.ai',
     zcode: 'ZCode',
+    codex: 'Codex',
     openrouter: 'OpenRouter',
     anthropic: 'Anthropic',
     openai: 'OpenAI',
@@ -124,7 +126,7 @@
 
   function shortId(id) {
     const raw = String(id || '');
-    const stripped = raw.replace(/^(zc|oc):/, '');
+    const stripped = raw.replace(/^(zc|oc|cx):/, '');
     return stripped.split('/').pop() || raw;
   }
 
@@ -204,6 +206,14 @@
     if (harness === 'opencode') {
       const ch = humanizeChannel(provider || channel || '');
       return ch && ch.toLowerCase() !== 'opencode' ? `${hLabel} · ${ch}` : hLabel;
+    }
+    if (harness === 'codex') {
+      if (provider === 'magpie') {
+        const ch = channel && channel !== 'magpie' ? humanizeChannel(channel) : '';
+        return ch ? `${hLabel} · Magpie / ${ch}` : `${hLabel} · Magpie`;
+      }
+      const ch = humanizeChannel(provider || channel || '');
+      return ch && ch.toLowerCase() !== 'codex' ? `${hLabel} · ${ch}` : hLabel;
     }
     const ch = humanizeChannel(provider || channel || '');
     return ch && ch.toLowerCase() !== hLabel.toLowerCase() ? `${hLabel} · ${ch}` : hLabel;
@@ -319,7 +329,7 @@
     menuOpen: false,
     addModelsOpen: false,
     presetsOpen: false,
-    modelFilter: 'all', // 'all' | 'pi' | 'opencode' | 'zcode' | 'free'
+    modelFilter: 'all', // 'all' | 'pi' | 'opencode' | 'zcode' | 'codex' | 'free'
     modelSearch: '',
     showAllMirrors: false,
     openProviderGroups: new Set(),
@@ -357,7 +367,9 @@
         ? Boolean(ui.data?.opencode?.installed)
         : model?.harness === 'zcode'
           ? Boolean(ui.data?.zcode?.installed)
-          : Boolean(ui.data?.pi?.installed);
+          : model?.harness === 'codex'
+            ? Boolean(ui.data?.codex?.installed)
+            : Boolean(ui.data?.pi?.installed);
     const authReady = model?.authReady !== false;
     return harnessInstalled && authReady && (!model?.isLocal || online);
   }
@@ -476,9 +488,10 @@
     const pi = ui.data?.pi || {};
     const oc = ui.data?.opencode || {};
     const zc = ui.data?.zcode || {};
+    const cx = ui.data?.codex || {};
     const gw = ui.data?.gateway || {};
     const online = Boolean(gw.online);
-    const anyHarness = Boolean(pi.installed || oc.installed || zc.installed);
+    const anyHarness = Boolean(pi.installed || oc.installed || zc.installed || cx.installed);
     const enabledModels = models.filter((m) => m.enabled);
     const readyCount = enabledModels.filter((m) => isModelReady(m)).length;
     const hostPort = gw.host && gw.port ? `${gw.host}:${gw.port}` : '—';
@@ -500,6 +513,7 @@
     const piText = pi.installed ? `pi${pi.version ? ` ${pi.version}` : ''}` : t('piMissing');
     const ocText = oc.installed ? `oc${oc.version ? ` ${oc.version}` : ''}` : '';
     const zcText = zc.installed ? `zc${zc.version ? ` ${zc.version}` : ''}` : '';
+    const cxText = cx.installed ? `codex${cx.version ? ` ${cx.version}` : ''}` : '';
     const gwText = online
       ? `Magpie ${hostPort}${gw.latencyMs != null ? ` (${gw.latencyMs}ms)` : ''}`
       : `Magpie ${t('offline')}`;
@@ -507,10 +521,10 @@
       enabledModels.length > 0 ? `${readyCount}/${enabledModels.length} ${t('readyCountSuffix')}` : '';
 
     const tip = ui.data
-      ? [piText, ocText, zcText, gwText, readyText].filter(Boolean).join(' · ')
+      ? [piText, ocText, zcText, cxText, gwText, readyText].filter(Boolean).join(' · ')
       : t('healthTitle');
 
-    return { dotClass, tip, anyHarness, online, pi, oc, zc, gw, enabledModels, readyCount };
+    return { dotClass, tip, anyHarness, online, pi, oc, zc, cx, gw, enabledModels, readyCount };
   }
 
   function updateWorkerChrome() {
@@ -918,11 +932,12 @@
     const version = appEl?.dataset?.version || '';
     const lang = i18n().getLang();
     const health = computeHealthInfo(models);
-    const { pi, oc, zc, gw, online } = health;
+    const { pi, oc, zc, cx, gw, online } = health;
 
     const piVal = pi.installed ? pi.version || t('online') : t('piMissing');
     const ocVal = oc.installed ? oc.version || t('online') : t('ocMissing');
     const zcVal = zc.installed ? zc.version || t('online') : t('zcMissing');
+    const cxVal = cx.installed ? cx.version || t('online') : t('cxMissing');
     const gwVal = online
       ? `${t('online')}${gw.latencyMs != null ? ` · ${gw.latencyMs}ms` : ''}`
       : t('offline');
@@ -968,6 +983,11 @@
                   <span class="dot ${zc.installed ? 'dot-ok' : 'dot-muted'}" aria-hidden="true"></span>
                   <span class="menu-env-name">ZCode</span>
                   <span class="menu-env-val tabular-nums">${esc(zcVal)}</span>
+                </div>
+                <div class="menu-row">
+                  <span class="dot ${cx.installed ? 'dot-ok' : 'dot-muted'}" aria-hidden="true"></span>
+                  <span class="menu-env-name">Codex</span>
+                  <span class="menu-env-val tabular-nums">${esc(cxVal)}</span>
                 </div>
                 <div class="menu-row">
                   <span class="dot ${online ? 'dot-ok' : 'dot-err'}" aria-hidden="true"></span>
@@ -1404,6 +1424,7 @@
       if (ui.modelFilter === 'pi' && m.harness !== 'pi') return false;
       if (ui.modelFilter === 'opencode' && m.harness !== 'opencode') return false;
       if (ui.modelFilter === 'zcode' && m.harness !== 'zcode') return false;
+      if (ui.modelFilter === 'codex' && m.harness !== 'codex') return false;
       if (ui.modelFilter === 'free' && !(m.isFree || isFreeCost(m.cost))) return false;
       if (query) {
         const hay = `${m.id} ${m.name || ''} ${m.provider || ''} ${m.channel || ''} ${providerLabel(m)} ${m.harness || ''}`.toLowerCase();
@@ -1594,6 +1615,7 @@
       { id: 'pi', label: t('filterPi') },
       { id: 'opencode', label: t('filterOpenCode') },
       { id: 'zcode', label: t('filterZCode') },
+      { id: 'codex', label: t('filterCodex') },
       { id: 'free', label: t('filterFree') },
     ];
 

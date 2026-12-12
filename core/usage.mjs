@@ -10,7 +10,7 @@ export const USAGE_SCHEMA_VERSION = 2;
 export const TASK_KINDS = Object.freeze(['review', 'execute', 'bench', 'ping']);
 
 const VALID_TASK_KINDS = new Set(TASK_KINDS);
-const VALID_HARNESSES = new Set(['pi', 'opencode', 'zcode']);
+const VALID_HARNESSES = new Set(['pi', 'opencode', 'zcode', 'codex']);
 const VALID_STATUSES = new Set(['success', 'failed', 'timeout', 'aborted', 'cutoff', 'unknown']);
 const VALID_COST_SOURCES = new Set(['reported', 'estimated', 'unknown', 'legacy']);
 const VALID_BILLING_TYPES = new Set(['metered', 'subscription', 'free', 'unknown']);
@@ -94,6 +94,12 @@ export function formatCanonicalLedgerModelId({
     return fallback || rawModel || 'unknown';
   }
 
+  if (h === 'codex') {
+    if (rawModel && rawModel.startsWith('cx:')) return rawModel;
+    if (rawProvider && rawModel) return `cx:${rawProvider}/${rawModel}`;
+    return fallback || rawModel || 'unknown';
+  }
+
   // Pi harness: Magpie models keep their raw upstream ID (e.g. zcode/GLM-5.4, khala/gpt-6.3-astra).
   // Non-Magpie native Pi providers prefix provider/ unless already prefixed by that exact provider.
   if (rawProvider && rawProvider !== 'magpie' && rawModel) {
@@ -136,6 +142,21 @@ export function inferModelIdentity(entry = {}) {
     const parsedProv = slashIdx > 0 ? rest.slice(0, slashIdx) : null;
     if (!provider && parsedProv) provider = parsedProv;
     if (!channel && (provider || parsedProv)) channel = provider || parsedProv;
+    if (provider && explicitHarness) identitySource = 'explicit';
+  } else if (model.startsWith('cx:')) {
+    harness = harness || 'codex';
+    const rest = model.slice(3);
+    const slashIdx = rest.indexOf('/');
+    const parsedProv = slashIdx > 0 ? rest.slice(0, slashIdx) : null;
+    const parsedRawModel = slashIdx > 0 ? rest.slice(slashIdx + 1) : '';
+    if (!provider && parsedProv) provider = parsedProv;
+    if (!channel) {
+      if ((provider || parsedProv) === 'magpie' && parsedRawModel.includes('/')) {
+        channel = parsedRawModel.slice(0, parsedRawModel.indexOf('/'));
+      } else if (provider || parsedProv) {
+        channel = provider || parsedProv;
+      }
+    }
     if (provider && explicitHarness) identitySource = 'explicit';
   } else {
     // Plain ID without zc:/oc: prefix — Pi harness (never misclassify zcode/GLM-5.4 as zcode harness)

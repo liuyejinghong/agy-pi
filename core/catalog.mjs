@@ -34,6 +34,13 @@ import {
   resolvePiBinary,
 } from './harnesses/pi.mjs';
 import {
+  CODEX_ID_PREFIX,
+  getCodexCatalogSignature,
+  isCodexModelId,
+  loadCodexCatalog,
+  parseCodexModelId,
+} from './harnesses/codex.mjs';
+import {
   getZCodeCatalogSignature,
   isZCodeModelId,
   loadZCodeCatalog,
@@ -176,7 +183,7 @@ export function normalizeProviderKey(value) {
       provider = trimmed.slice(slashIdx + 1).trim();
     }
   }
-  if (!['pi', 'opencode', 'zcode'].includes(harness) || !provider) return null;
+  if (!['pi', 'opencode', 'zcode', 'codex'].includes(harness) || !provider) return null;
   return `${harness}::${provider}`;
 }
 
@@ -205,13 +212,23 @@ function extractUpstreamOrigin(baseUrl) {
   }
 }
 
+function isGptFamilyModel(rawModelId) {
+  if (typeof rawModelId !== 'string') return false;
+  return /(?:^|\/)(?:gpt|o[134](?:\b|-)|codex)/i.test(rawModelId.trim());
+}
+
 function getCanonicalOwnerRank(model, origin) {
   const readyPenalty = model.authReady === false ? 1000 : 0;
   const h = model.harness || 'pi';
   const p = String(model.provider || '');
 
   let affinity = 50;
-  if (origin === 'opencode.ai:443' || (origin && origin.endsWith('.opencode.ai:443'))) {
+  if (origin === 'chatgpt.com:443' || origin === 'api.openai.com:443') {
+    if (h === 'codex') affinity = 0;
+    else if (h === 'pi') affinity = 1;
+    else if (h === 'opencode') affinity = 2;
+    else affinity = 3;
+  } else if (origin === 'opencode.ai:443' || (origin && origin.endsWith('.opencode.ai:443'))) {
     if (h === 'opencode' && p === 'opencode') affinity = 0;
     else if (h === 'opencode') affinity = 1;
     else if (h === 'pi') affinity = 2;
@@ -222,10 +239,28 @@ function getCanonicalOwnerRank(model, origin) {
     else if (h === 'pi') affinity = 2;
     else affinity = 3;
   } else if (model.isLocal) {
-    affinity = h === 'pi' ? 0 : h === 'opencode' ? 1 : 2;
+    if (isGptFamilyModel(model.rawModelId)) {
+      affinity = h === 'codex' ? 0 : h === 'pi' ? 1 : h === 'opencode' ? 2 : 3;
+    } else {
+      affinity = h === 'pi' ? 0 : h === 'opencode' ? 1 : h === 'zcode' ? 2 : 3;
+    }
   } else {
     const authRank = model.authType === 'oauth' || model.isFree ? 0 : 10;
-    const harnessRank = h === 'pi' ? 0 : h === 'opencode' ? 1 : 2;
+    const harnessRank = isGptFamilyModel(model.rawModelId)
+      ? h === 'codex'
+        ? 0
+        : h === 'pi'
+          ? 1
+          : h === 'opencode'
+            ? 2
+            : 3
+      : h === 'pi'
+        ? 0
+        : h === 'opencode'
+          ? 1
+          : h === 'zcode'
+            ? 2
+            : 3;
     affinity = authRank + harnessRank;
   }
 
@@ -420,7 +455,8 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
   const binEnv = process.env.AGY_RELAY_PI_BIN || process.env.AGY_PI_BIN || '';
   const ocSig = getOpenCodeCatalogSignature();
   const zcSig = getZCodeCatalogSignature();
-  const cacheKey = `${piAgentDir}|${profilesPath}|${binEnv}|${modelsSig}|${modelsStoreSig}|${authSig}|${profilesSig}|${versionSig}|${ocSig}|${zcSig}`;
+  const cxSig = getCodexCatalogSignature();
+  const cacheKey = `${piAgentDir}|${profilesPath}|${binEnv}|${modelsSig}|${modelsStoreSig}|${authSig}|${profilesSig}|${versionSig}|${ocSig}|${zcSig}|${cxSig}`;
 
   if (!force && !refreshOpenCode && snapshotCache && snapshotCache.cacheKey === cacheKey) {
     return snapshotCache.snapshot;
@@ -445,7 +481,8 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
 
   const ocCatalog = loadOpenCodeCatalog({ configDir, force: refreshOpenCode });
   const zcCatalog = loadZCodeCatalog();
-  const combinedRaw = [...piRawModels, ...ocCatalog.models, ...zcCatalog.models];
+  const cxCatalog = loadCodexCatalog();
+  const combinedRaw = [...piRawModels, ...ocCatalog.models, ...zcCatalog.models, ...cxCatalog.models];
 
   const profiles = readRawProfiles(profilesPath);
   const hiddenProviders = profiles.hiddenProviders || [];
@@ -513,7 +550,9 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
   }
 
   const etag = createHash('sha1')
-    .update(`${cacheKey}|${binary || ''}|${ocCatalog.binary || ''}|${zcCatalog.binary || ''}|${models.length}`)
+    .update(
+      `${cacheKey}|${binary || ''}|${ocCatalog.binary || ''}|${zcCatalog.binary || ''}|${cxCatalog.binary || ''}|${models.length}`
+    )
     .digest('hex')
     .slice(0, 16);
 
@@ -538,6 +577,12 @@ export function getCatalogSnapshot({ force = false, refreshOpenCode = false } = 
       version: zcCatalog.version || null,
       bundledBuiltinPath: zcCatalog.bundledBuiltinPath || null,
       keyringUrl: zcCatalog.keyringUrl || null,
+    },
+    codex: {
+      installed: Boolean(cxCatalog.installed),
+      binary: cxCatalog.binary || null,
+      version: cxCatalog.version || null,
+      homeDir: cxCatalog.homeDir || null,
     },
     baseUrl,
     gatewayHost,
@@ -594,6 +639,23 @@ export function resolveModelSelection(
               isLocal: Boolean(zcMatch.isLocal),
               authType: zcMatch.authType || 'api_key',
               catalogModel: zcMatch,
+            };
+          }
+        }
+        if (normalizedHarness === 'codex' && !isCodexModelId(requested)) {
+          const cxMatch =
+            byId.get(`${CODEX_ID_PREFIX}${requested}`) ||
+            byId.get(`${CODEX_ID_PREFIX}magpie/${requested}`) ||
+            byId.get(`${CODEX_ID_PREFIX}openai/${requested}`);
+          if (cxMatch) {
+            return {
+              id: cxMatch.id,
+              harness: 'codex',
+              provider: cxMatch.provider,
+              rawModelId: cxMatch.rawModelId,
+              isLocal: Boolean(cxMatch.isLocal),
+              authType: cxMatch.authType || 'api_key',
+              catalogModel: cxMatch,
             };
           }
         }
@@ -667,30 +729,89 @@ export function resolveModelSelection(
       };
     }
 
-    // 3. Unambiguous shorthand fallback to OpenCode or ZCode when --harness is omitted
+    // 2c. Explicit cx: prefix or --harness codex
+    if (isCodexModelId(requested)) {
+      if (normalizedHarness && normalizedHarness !== 'codex') {
+        throw new Error(
+          `Model "${requested}" belongs to harness "codex", not "${normalizedHarness}".`
+        );
+      }
+    }
+    if (isCodexModelId(requested) || normalizedHarness === 'codex') {
+      const parsed = parseCodexModelId(requested);
+      if (!parsed) {
+        // Allow `--harness codex --model gpt-6-luna` shorthand -> lookup openai/magpie in catalog or default to openai
+        if (normalizedHarness === 'codex' && !isCodexModelId(requested) && !requested.includes('/')) {
+          const openaiMatch = byId.get(`${CODEX_ID_PREFIX}openai/${requested}`);
+          const magpieMatch = byId.get(`${CODEX_ID_PREFIX}magpie/${requested}`);
+          const chosenCx = openaiMatch || magpieMatch || null;
+          if (chosenCx) {
+            return {
+              id: chosenCx.id,
+              harness: 'codex',
+              provider: chosenCx.provider,
+              rawModelId: chosenCx.rawModelId,
+              isLocal: Boolean(chosenCx.isLocal),
+              authType: chosenCx.authType || 'oauth',
+              catalogModel: chosenCx,
+            };
+          }
+          return {
+            id: `${CODEX_ID_PREFIX}openai/${requested}`,
+            harness: 'codex',
+            provider: 'openai',
+            rawModelId: requested,
+            isLocal: false,
+            authType: 'oauth',
+            catalogModel: null,
+          };
+        }
+        throw new Error(
+          `Invalid Codex model "${requested}". Expected format "cx:<provider>/<model>" or "--harness codex --model <provider>/<model>".`
+        );
+      }
+      const cxMatch = byId.get(parsed.canonicalId) || null;
+      if (!cxMatch && normalizedHarness === 'codex' && !isCodexModelId(requested)) {
+        const magpieMatch = byId.get(`${CODEX_ID_PREFIX}magpie/${requested}`);
+        if (magpieMatch) {
+          return {
+            id: magpieMatch.id,
+            harness: 'codex',
+            provider: magpieMatch.provider,
+            rawModelId: magpieMatch.rawModelId,
+            isLocal: Boolean(magpieMatch.isLocal),
+            authType: magpieMatch.authType || 'api_key',
+            catalogModel: magpieMatch,
+          };
+        }
+      }
+      return {
+        id: cxMatch ? cxMatch.id : parsed.canonicalId,
+        harness: 'codex',
+        provider: cxMatch ? cxMatch.provider : parsed.provider,
+        rawModelId: cxMatch ? cxMatch.rawModelId : parsed.rawModelId,
+        isLocal: cxMatch ? Boolean(cxMatch.isLocal) : parsed.provider === 'magpie',
+        authType: cxMatch?.authType || (parsed.provider === 'openai' ? 'oauth' : 'api_key'),
+        catalogModel: cxMatch,
+      };
+    }
+
+    // 3. Unambiguous shorthand fallback to OpenCode, ZCode, or Codex when --harness is omitted
     if (!normalizedHarness) {
       const ocShorthand = byId.get(`${OPENCODE_ID_PREFIX}${requested}`);
       const zcShorthand = byId.get(`${ZCODE_ID_PREFIX}${requested}`);
-      if (ocShorthand && !zcShorthand) {
+      const cxShorthand = byId.get(`${CODEX_ID_PREFIX}${requested}`);
+      const shorthands = [ocShorthand, zcShorthand, cxShorthand].filter(Boolean);
+      if (shorthands.length === 1) {
+        const chosenShort = shorthands[0];
         return {
-          id: ocShorthand.id,
-          harness: 'opencode',
-          provider: ocShorthand.provider,
-          rawModelId: ocShorthand.rawModelId,
-          isLocal: Boolean(ocShorthand.isLocal),
-          authType: ocShorthand.authType || 'stored',
-          catalogModel: ocShorthand,
-        };
-      }
-      if (zcShorthand && !ocShorthand) {
-        return {
-          id: zcShorthand.id,
-          harness: 'zcode',
-          provider: zcShorthand.provider,
-          rawModelId: zcShorthand.rawModelId,
-          isLocal: Boolean(zcShorthand.isLocal),
-          authType: zcShorthand.authType || 'api_key',
-          catalogModel: zcShorthand,
+          id: chosenShort.id,
+          harness: chosenShort.harness,
+          provider: chosenShort.provider,
+          rawModelId: chosenShort.rawModelId,
+          isLocal: Boolean(chosenShort.isLocal),
+          authType: chosenShort.authType || 'api_key',
+          catalogModel: chosenShort,
         };
       }
     }
@@ -832,7 +953,9 @@ export async function getFullState({ force = false, refreshOpenCode = false } = 
         ? snapshot.opencode.installed
         : m.harness === 'zcode'
           ? snapshot.zcode.installed
-          : snapshot.pi.installed;
+          : m.harness === 'codex'
+            ? snapshot.codex.installed
+            : snapshot.pi.installed;
     const usesMagpieGateway =
       m.isLocal &&
       (m.provider === 'magpie' ||
@@ -854,6 +977,11 @@ export async function getFullState({ force = false, refreshOpenCode = false } = 
       binary: snapshot.zcode.binary,
       appVersion: snapshot.zcode.appVersion,
       version: snapshot.zcode.version,
+    },
+    codex: {
+      installed: snapshot.codex.installed,
+      binary: snapshot.codex.binary,
+      version: snapshot.codex.version,
     },
     gateway: {
       host: snapshot.gatewayHost,
@@ -959,7 +1087,7 @@ export function applyProfileAction(payload) {
     const providerKey = normalizeProviderKey(rawKey);
     if (!providerKey) {
       throw new Error(
-        `Invalid providerKey "${rawKey}". Expected "<pi|opencode|zcode>::<provider>" or "<pi|opencode|zcode>/<provider>".`
+        `Invalid providerKey "${rawKey}". Expected "<pi|opencode|zcode|codex>::<provider>" or "<pi|opencode|zcode|codex>/<provider>".`
       );
     }
     const hidden = Boolean(payload.hidden);
@@ -1000,15 +1128,20 @@ export function applyProfileAction(payload) {
   const modelById = new Map(snapshot.models.map((m) => [m.id, m]));
   let resolvedId = modelId.trim();
   let catalogModel = modelById.get(resolvedId);
-  if (!catalogModel && !isOpenCodeModelId(resolvedId) && !isZCodeModelId(resolvedId)) {
-    const ocCandidate = modelById.get(`${OPENCODE_ID_PREFIX}${resolvedId}`);
-    const zcCandidate = modelById.get(`${ZCODE_ID_PREFIX}${resolvedId}`);
-    if (ocCandidate && !zcCandidate) {
-      resolvedId = ocCandidate.id;
-      catalogModel = ocCandidate;
-    } else if (zcCandidate && !ocCandidate) {
-      resolvedId = zcCandidate.id;
-      catalogModel = zcCandidate;
+  if (
+    !catalogModel &&
+    !isOpenCodeModelId(resolvedId) &&
+    !isZCodeModelId(resolvedId) &&
+    !isCodexModelId(resolvedId)
+  ) {
+    const candidates = [
+      modelById.get(`${OPENCODE_ID_PREFIX}${resolvedId}`),
+      modelById.get(`${ZCODE_ID_PREFIX}${resolvedId}`),
+      modelById.get(`${CODEX_ID_PREFIX}${resolvedId}`),
+    ].filter(Boolean);
+    if (candidates.length === 1) {
+      resolvedId = candidates[0].id;
+      catalogModel = candidates[0];
     }
   }
 

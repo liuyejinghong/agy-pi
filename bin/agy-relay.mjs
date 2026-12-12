@@ -19,15 +19,15 @@ import { inspectDataRootState, migrateLegacyDataDir } from '../core/migrate.mjs'
 import { runBenchMatrix, runPiTask } from '../core/runner.mjs';
 import { runWorkerTask } from '../core/worker.mjs';
 
-const USAGE = `agy-relay - Clean-room multi-harness (Pi + OpenCode + ZCode) reviewer, benchmark runner, and resumable Worker runtime
+const USAGE = `agy-relay - Clean-room multi-harness (Pi + OpenCode + ZCode + Codex) reviewer, benchmark runner, and resumable Worker runtime
 
 Usage:
-  agy-relay status [--harness pi|opencode|zcode] [--json]
-  agy-relay ping [--harness pi|opencode|zcode] [--model <id>] [--thinking <lv>] [--timeout-sec <n>] [--json]
-  agy-relay review [--harness pi|opencode|zcode] [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n|0|none>] [--json] [prompt]
-  agy-relay exec --cwd <dir> [--harness pi|opencode|zcode] [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n|0|none>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
-  agy-relay bench --task-dir <dir> [--bench-kind review|edit] [--harness pi|opencode|zcode] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n|0|none>] [--json] [prompt]
-  agy-relay worker run --cwd <dir> [--preset worker|clean-room] [--harness pi|opencode|zcode] [--model <id>] [--thinking <lv>] [--title <text>] [--allow-write <glob>...] [--verify <cmd>] [--web auto|on|off] [--mcp <name1,name2>] [--skill <name|path>...] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--allow-images] [--json] [prompt]
+  agy-relay status [--harness pi|opencode|zcode|codex] [--json]
+  agy-relay ping [--harness pi|opencode|zcode|codex] [--model <id>] [--thinking <lv>] [--timeout-sec <n>] [--json]
+  agy-relay review [--harness pi|opencode|zcode|codex] [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--at <file>...] [--no-context-files] [--allow-images] [--cwd <dir>] [--timeout-sec <n|0|none>] [--json] [prompt]
+  agy-relay exec --cwd <dir> [--harness pi|opencode|zcode|codex] [--model <id>] [--thinking <lv>] [--prompt-file <path>] [--timeout-sec <n|0|none>] [--tools <csv|none>] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--no-context-files|--context-files] [--allow-images] [--json] [prompt]
+  agy-relay bench --task-dir <dir> [--bench-kind review|edit] [--harness pi|opencode|zcode|codex] [--models id1,id2|all-enabled] [--concurrency <n>] [--prompt-file <path>] [--context-files] [--timeout-sec <n|0|none>] [--json] [prompt]
+  agy-relay worker run --cwd <dir> [--preset worker|clean-room] [--harness pi|opencode|zcode|codex] [--model <id>] [--thinking <lv>] [--title <text>] [--allow-write <glob>...] [--verify <cmd>] [--web auto|on|off] [--mcp <name1,name2>] [--skill <name|path>...] [--subagents off|self] [--sandbox none|seatbelt] [--deny-root <path>...] [--allow-read-file <path>...] [--base-url <url>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--allow-images] [--json] [prompt]
   agy-relay worker resume <jobId> [--verify <cmd>] [--max-turns <n>] [--timeout-sec <n|0|none>] [--prompt-file <path>] [--json] [prompt]
   agy-relay worker status [<jobId>] [--all] [--json]
   agy-relay worker diff <jobId> [--json]
@@ -158,6 +158,9 @@ function formatStatusText(state, { harnessFilter = null } = {}) {
   const zcLine = state.zcode?.installed
     ? `${state.zcode.binary} (cli v${state.zcode.version || 'unknown'}${state.zcode.appVersion ? `, app v${state.zcode.appVersion}` : ''})`
     : 'not installed';
+  const cxLine = state.codex?.installed
+    ? `${state.codex.binary} (v${state.codex.version || 'unknown'})`
+    : 'not installed';
   const gwLine = state.gateway.online
     ? `online (${state.gateway.host}:${state.gateway.port}, ${state.gateway.latencyMs}ms)`
     : `offline (${state.gateway.host}:${state.gateway.port}, ${state.gateway.error || 'unreachable'})`;
@@ -165,6 +168,7 @@ function formatStatusText(state, { harnessFilter = null } = {}) {
   lines.push(`Pi:       ${piLine}`);
   lines.push(`OpenCode: ${ocLine}`);
   lines.push(`ZCode:    ${zcLine}`);
+  lines.push(`Codex:    ${cxLine}`);
   lines.push(`Gateway:  ${gwLine}`);
   lines.push(`Reviewer: ${state.defaultReviewer || '(none)'}`);
   lines.push(`Worker:   ${state.defaultWorker || '(none)'}`);

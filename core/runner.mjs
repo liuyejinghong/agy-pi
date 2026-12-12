@@ -61,6 +61,11 @@ import {
   writePiSubagentsConfig,
 } from './harnesses/pi.mjs';
 import {
+  parseCodexEvent,
+  prepareCodexRuntime,
+  resolveCodexHomeDir,
+} from './harnesses/codex.mjs';
+import {
   parseZCodeEvent,
   prepareZCodeRuntime,
   ZCODE_KEYRING_HOOK_PATH,
@@ -689,6 +694,7 @@ export function buildSeatbeltProfile({
     resolveOpenCodeConfigDir(),
     resolveOpenCodeDataDir(),
     join(homedir(), '.zcode'),
+    resolveCodexHomeDir(),
     ...(Array.isArray(protectWriteSubpaths) ? protectWriteSubpaths : []),
   ]) {
     if (typeof p !== 'string' || !p.trim()) continue;
@@ -901,6 +907,12 @@ export async function runPiTask({
     if (!snapshot.zcode?.installed || !snapshot.zcode?.binary) {
       throw new Error(
         'ZCode runtime not found. Install /Applications/ZCode.app or set AGY_ZCODE_BIN.'
+      );
+    }
+  } else if (targetHarness === 'codex') {
+    if (!snapshot.codex?.installed || !snapshot.codex?.binary) {
+      throw new Error(
+        'Codex CLI not found. Install `@openai/codex` (`npm i -g @openai/codex`) or set AGY_CODEX_BIN.'
       );
     }
   } else {
@@ -1316,6 +1328,76 @@ export async function runPiTask({
         writeFileSync(profilePath, profileText, { mode: 0o600 });
         spawnCmd = SEATBELT_BIN;
         spawnArgs = ['-f', profilePath, zcRuntime.command, ...zcRuntime.args];
+      }
+    } else if (targetHarness === 'codex') {
+      const baseEnv = buildScrubbedEnv(null, {
+        stripProxy: shouldStripProxy,
+        provider: targetProvider,
+      });
+      const python3Path = resolveExecutableOnPath(
+        'python3',
+        baseEnv.PATH || process.env.PATH || ''
+      );
+      if (python3Path) {
+        const binDir = join(runDir, 'bin');
+        mkdirSync(binDir, { mode: 0o700 });
+        symlinkSync(python3Path, join(binDir, 'python'));
+        baseEnv.PATH = baseEnv.PATH ? `${binDir}${delimiter}${baseEnv.PATH}` : binDir;
+      }
+
+      const cxRuntime = prepareCodexRuntime({
+        binary: snapshot.codex.binary,
+        runtimeDir: runDir,
+        execCwd,
+        targetProvider,
+        rawModelId,
+        authType: selection.authType,
+        thinking: resolvedThinking,
+        mode,
+        allowWrite: allowCwdWrite,
+        noTools: mode === 'ping' || defaultTools.length === 0,
+        subagents,
+        allowWeb: mode === 'exec',
+        webMode: mode === 'exec' ? 'auto' : 'off',
+        allowContextFiles: effectiveAllowContext,
+        sandbox,
+        systemPrompt: mode === 'ping' ? PING_SYSTEM_PROMPT : '',
+        catalogModel,
+        baseUrl: effectiveBaseUrl,
+        baseEnv,
+        shouldStripProxy,
+        atFiles,
+        prompt: resolvedPrompt,
+      });
+
+      spawnCmd = cxRuntime.command;
+      spawnArgs = cxRuntime.args;
+      spawnEnv = cxRuntime.env;
+
+      if (sandbox === 'seatbelt') {
+        const cxAllowReadFiles = [...allowReadFiles, ...cxRuntime.allowReadFiles];
+        const cxAllowReadSubpaths = Array.isArray(cxRuntime.allowReadSubpaths)
+          ? cxRuntime.allowReadSubpaths
+          : [];
+        const profileText = buildSeatbeltProfile({
+          harness: 'codex',
+          denyRoots,
+          allowReadFiles: cxAllowReadFiles,
+          allowReadSubpaths: cxAllowReadSubpaths,
+          allowCwdWrite,
+          allowedLocalPorts: effectiveLocalPort ? [effectiveLocalPort] : [],
+          allowRemoteNetwork: !isLocalTarget,
+          execCwd,
+          runDir,
+          piBinary: cxRuntime.command,
+          sourceAgentDir,
+          nodeExecPath: process.execPath,
+          subagents,
+        });
+        const profilePath = join(runDir, 'seatbelt.sb');
+        writeFileSync(profilePath, profileText, { mode: 0o600 });
+        spawnCmd = SEATBELT_BIN;
+        spawnArgs = ['-f', profilePath, cxRuntime.command, ...cxRuntime.args];
       }
     } else {
       const agentDir = join(runDir, 'agent');
@@ -1788,6 +1870,74 @@ export async function runPiTask({
         return;
       }
 
+      if (targetHarness === 'codex') {
+        const parsed = parseCodexEvent(event);
+        if (!parsed) return;
+        if (parsed.kind === 'turn_start') {
+          ocStepTextParts = [];
+          if (obsState) {
+            obsState.currentActivity = `Turn ${turns + 1} thinking...`;
+            flushObsState(false);
+          }
+        } else if (parsed.kind === 'activity') {
+          if (obsState && parsed.label) {
+            obsState.currentActivity = parsed.label;
+            flushObsState(false);
+          }
+        } else if (parsed.kind === 'text') {
+          if (parsed.text) {
+            const trimmedText = parsed.text.trim();
+            if (trimmedText) {
+              if (parsed.phase === 'final_answer' || !parsed.phase) {
+                ocStepTextParts = [trimmedText];
+                lastAssistantText = trimmedText;
+                lastNonEmptyText = trimmedText;
+              } else if (!lastNonEmptyText) {
+                lastNonEmptyText = trimmedText;
+              }
+            }
+          }
+        } else if (parsed.kind === 'tool_use') {
+          if (obsState) {
+            obsState.currentActivity = `Running ${parsed.toolName || 'tool'}`;
+            flushObsState(false);
+          }
+        } else if (parsed.kind === 'turn_end') {
+          turns += 1;
+          stopReason = parsed.stopReason || 'stop';
+          const u = parsed.usage;
+          if (u.contextUsed > peakContextTokens) peakContextTokens = u.contextUsed;
+          freshInputTokens += u.input;
+          cacheReadTokens += u.cacheRead;
+          cacheWriteTokens += u.cacheWrite;
+          outputTokens += u.output;
+          reasoningTokens += u.reasoning || 0;
+          if (parsed.costReported && typeof parsed.costUsd === 'number') {
+            costReported = true;
+            costUsd += parsed.costUsd;
+          }
+          if (obsState) {
+            obsState.currentActivity = `Turn ${turns} completed`;
+            flushObsState(false);
+          }
+          if (ocStepTextParts.length > 0) {
+            const stepText = ocStepTextParts.join('\n').trim();
+            if (stepText) {
+              lastAssistantText = stepText;
+              lastNonEmptyText = stepText;
+            }
+          }
+          if (stopReason === 'stop' || stopReason === 'end_turn') {
+            unresolvedError = false;
+          }
+        } else if (parsed.kind === 'error') {
+          eventError = parsed.message;
+          stopReason = 'error';
+          unresolvedError = true;
+        }
+        return;
+      }
+
       if (event.type === 'message_end' && event.message?.role === 'assistant') {
         seenAssistantMessageEnd = true;
         recordAssistantMessage(event.message);
@@ -1957,6 +2107,7 @@ export async function runPiTask({
       piVersion: targetHarness === 'pi' ? snapshot.pi.version || null : null,
       opencodeVersion: targetHarness === 'opencode' ? snapshot.opencode?.version || null : null,
       zcodeVersion: targetHarness === 'zcode' ? snapshot.zcode?.version || null : null,
+      codexVersion: targetHarness === 'codex' ? snapshot.codex?.version || null : null,
       ...(targetHarness === 'zcode' && snapshot.zcode?.appVersion
         ? { zcodeAppVersion: snapshot.zcode.appVersion }
         : {}),
@@ -2114,6 +2265,9 @@ export async function runPiTask({
             reasoningTokens,
             costUsd: costReported ? Number(costUsd.toFixed(6)) : null,
             costReported,
+            ...(targetHarness === 'codex' && targetProvider === 'openai' && selection.authType === 'oauth'
+              ? { billingType: 'subscription' }
+              : {}),
             isFreeModel,
             usageQuality:
               finalStatus === 'timeout' || finalStatus === 'aborted'
