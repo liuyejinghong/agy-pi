@@ -30,6 +30,7 @@ import {
   captureTreeSnapshot,
   checkWriteWhitelist,
   diffTreeSnapshots,
+  EPHEMERAL_SECRET_REL_PATHS,
   generateJobId,
   getProcessStartTime,
   killProcessTree,
@@ -199,6 +200,7 @@ export async function runWorkerTask({
   let sigkillHandle = null;
   let onSigInt = null;
   let onSigTerm = null;
+  let onSigHup = null;
   const verifyAbortController = new AbortController();
 
   const runtimeDir = resolveRuntimeDir(jobDir);
@@ -280,8 +282,10 @@ export async function runWorkerTask({
   };
   onSigInt = () => handleSignal('SIGINT');
   onSigTerm = () => handleSignal('SIGTERM');
+  onSigHup = () => handleSignal('SIGHUP');
   process.once('SIGINT', onSigInt);
   process.once('SIGTERM', onSigTerm);
+  process.once('SIGHUP', onSigHup);
 
   try {
     let frozenMeta = null;
@@ -1925,6 +1929,7 @@ export async function runWorkerTask({
     if (sigkillHandle) clearTimeout(sigkillHandle);
     if (onSigInt) process.off('SIGINT', onSigInt);
     if (onSigTerm) process.off('SIGTERM', onSigTerm);
+    if (onSigHup) process.off('SIGHUP', onSigHup);
 
     verifyAbortController.abort();
     // Only sweep child process tree if harness is still tracked as live (verified by startTime)
@@ -1939,12 +1944,7 @@ export async function runWorkerTask({
     }
 
     // Remove ephemeral secret files safely (ancestor-symlink verified, never following leaf symlinks)
-    for (const relSecret of [
-      'runtime/agent/auth.json',
-      'runtime/agent/mcp.json',
-      'runtime/opencode.json',
-      'runtime/zcode-home/.zcode/v2/provider_config.json',
-    ]) {
+    for (const relSecret of EPHEMERAL_SECRET_REL_PATHS) {
       safeUnlinkUnderBase(jobDir, relSecret);
     }
 

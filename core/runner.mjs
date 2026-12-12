@@ -952,6 +952,7 @@ export async function runPiTask({
   let abortedBySignal = null;
   let onSigInt = null;
   let onSigTerm = null;
+  let onSigHup = null;
   let authLinkPathToClean = null;
 
   const terminateChild = () => {
@@ -1359,8 +1360,10 @@ export async function runPiTask({
     };
     onSigInt = () => handleSignal('SIGINT');
     onSigTerm = () => handleSignal('SIGTERM');
+    onSigHup = () => handleSignal('SIGHUP');
     process.once('SIGINT', onSigInt);
     process.once('SIGTERM', onSigTerm);
+    process.once('SIGHUP', onSigHup);
 
     if (Number.isFinite(timeoutSec) && timeoutSec > 0) {
       timeoutHandle = setTimeout(() => {
@@ -1784,6 +1787,7 @@ export async function runPiTask({
     if (sigkillHandle) clearTimeout(sigkillHandle);
     if (onSigInt) process.off('SIGINT', onSigInt);
     if (onSigTerm) process.off('SIGTERM', onSigTerm);
+    if (onSigHup) process.off('SIGHUP', onSigHup);
 
     if (child && child.pid) {
       killProcessGroup(child.pid, 'SIGKILL');

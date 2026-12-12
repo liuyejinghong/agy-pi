@@ -314,4 +314,37 @@ describe('core/jobs.mjs', () => {
     assert.equal(discovered.jobs.length, 1);
     assert.equal(discovered.jobs[0].jobId, 'w-new-worker-1');
   });
+
+  it('cleans up ephemeral secret files when stopJob transitions an orphaned job', () => {
+    const cfgDir = makeTempDir('agy-pi-jobs-orphan-stop-');
+    process.env.AGY_PI_CONFIG_DIR = cfgDir;
+
+    const jobId = 'w-orphan-stop-1';
+    const jobDir = resolveJobDir(jobId);
+    const agentDir = join(jobDir, 'runtime', 'agent');
+    mkdirSync(agentDir, { recursive: true });
+    writeJsonAtomic(join(jobDir, 'state.json'), {
+      jobId,
+      title: 'Orphaned with secrets',
+      status: 'running',
+      supervisorPid: 999997,
+      supervisorStartTime: 'Mon Jan 01 00:00:00 2020',
+      updatedAt: new Date().toISOString(),
+    });
+    writeFileSync(join(agentDir, 'auth.json'), '{"secret":"a"}\n');
+    writeFileSync(join(agentDir, 'mcp.json'), '{"mcpServers":{}}\n');
+    writeFileSync(join(agentDir, 'mcp-auth.json'), '{"token":"t"}\n');
+    writeFileSync(join(agentDir, 'models.json'), '{"providers":{}}\n');
+
+    const res = stopJob(jobId);
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 'stopped');
+
+    const updated = JSON.parse(readFileSync(join(jobDir, 'state.json'), 'utf8'));
+    assert.equal(updated.status, 'stopped');
+    assert.equal(existsSync(join(agentDir, 'auth.json')), false);
+    assert.equal(existsSync(join(agentDir, 'mcp.json')), false);
+    assert.equal(existsSync(join(agentDir, 'mcp-auth.json')), false);
+    assert.equal(existsSync(join(agentDir, 'models.json')), false);
+  });
 });

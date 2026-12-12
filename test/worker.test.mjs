@@ -221,6 +221,8 @@ describe('core/worker.mjs & catalog defaultWorker', () => {
     // Ephemeral secret files cleaned in finally
     assert.equal(existsSync(join(jobAgentDir, 'auth.json')), false);
     assert.equal(existsSync(join(jobAgentDir, 'mcp.json')), false);
+    assert.equal(existsSync(join(jobAgentDir, 'mcp-auth.json')), false);
+    assert.equal(existsSync(join(jobAgentDir, 'models.json')), false);
 
     // Check invocation wired builtin:mcp + builtin:tool-search + mcp__* + tool_search and stripped rotating OAuth
     const inv = JSON.parse(readFileSync(join(jobAgentDir, 'last-invocation.json'), 'utf8'));
@@ -395,5 +397,85 @@ describe('core/worker.mjs & catalog defaultWorker', () => {
       await new Promise((r) => srvAllowed.close(r));
       await new Promise((r) => srvBlocked.close(r));
     }
+  });
+
+  it('gracefully transitions to stopped and cleans secrets on SIGHUP', async () => {
+    const mockPiScript = `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const agentDir = process.env.PI_CODING_AGENT_DIR || '';
+if (agentDir) {
+  fs.writeFileSync(path.join(agentDir, 'mcp-auth.json'), '{"k":"v"}\\n');
+}
+process.on('SIGTERM', () => process.exit(143));
+setInterval(() => {}, 1000);
+`;
+    const env = setupMockEnv(mockPiScript);
+    const workDir = initGitWorkdir();
+
+    const jobId = 'w-sighup-test-1';
+    const workerModUrl = new URL('../core/worker.mjs', import.meta.url).href;
+    const runnerScript = `
+      import { runWorkerTask } from ${JSON.stringify(workerModUrl)};
+      try {
+        await runWorkerTask({
+          action: 'run',
+          jobId: ${JSON.stringify(jobId)},
+          cwd: ${JSON.stringify(workDir)},
+          title: 'SIGHUP test',
+          prompt: 'WAIT_FOREVER',
+          skipLazyGc: true,
+        });
+      } catch (err) {
+        process.exit(err?.code === 'EABORTED' ? 0 : 1);
+      }
+    `;
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', runnerScript], {
+      cwd: workDir,
+      env: {
+        ...process.env,
+        AGY_PI_BIN: env.piBin,
+        AGY_PI_AGENT_DIR: env.agentDir,
+        AGY_PI_CONFIG_DIR: env.configDir,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const jobDir = join(env.configDir, 'jobs', jobId);
+    const statePath = join(jobDir, 'state.json');
+    const deadline = Date.now() + 8000;
+    let sawRunning = false;
+    while (Date.now() < deadline) {
+      if (existsSync(statePath)) {
+        try {
+          const st = JSON.parse(readFileSync(statePath, 'utf8'));
+          if (st.status === 'running' && st.childPid) {
+            sawRunning = true;
+            break;
+          }
+        } catch {
+          // retry
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(sawRunning, true, 'worker should enter running state with childPid');
+
+    child.kill('SIGHUP');
+    const exitCode = await new Promise((resolveExit, rejectExit) => {
+      const t = setTimeout(() => rejectExit(new Error('SIGHUP child exit timeout')), 8000);
+      child.once('close', (code) => {
+        clearTimeout(t);
+        resolveExit(code);
+      });
+    });
+
+    assert.equal(exitCode, 0);
+    const finalState = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(finalState.status, 'stopped');
+    assert.equal(existsSync(join(jobDir, 'runtime', 'agent', 'auth.json')), false);
+    assert.equal(existsSync(join(jobDir, 'runtime', 'agent', 'mcp-auth.json')), false);
+    assert.equal(existsSync(join(jobDir, 'runtime', 'agent', 'models.json')), false);
   });
 });

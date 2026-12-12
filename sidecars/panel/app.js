@@ -200,6 +200,20 @@
     return `${min}m${rem}s`;
   }
 
+  function formatRelativeTime(iso) {
+    if (!iso) return '';
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return '';
+    const diffMs = Math.max(0, Date.now() - ts);
+    const min = Math.floor(diffMs / 60000);
+    if (min < 1) return t('relJustNow');
+    if (min < 60) return t('relMinutesAgo', { n: min });
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return t('relHoursAgo', { n: hr });
+    const days = Math.floor(hr / 24);
+    return t('relDaysAgo', { n: days });
+  }
+
   function readSavedTab() {
     try {
       const saved = localStorage.getItem(TAB_STORAGE_KEY);
@@ -1892,6 +1906,20 @@
           metaPlainParts.push(vLabel);
         }
 
+        if (job.effectiveStatus !== 'running') {
+          const rel = formatRelativeTime(job.updatedAt || job.finishedAt || job.startedAt);
+          if (rel) {
+            metaHtmlParts.push(`<span class="tabular-nums">${esc(rel)}</span>`);
+            metaPlainParts.push(rel);
+          }
+        }
+
+        const effectiveAlert =
+          job.alert ||
+          (job.effectiveStatus === 'orphaned'
+            ? { level: 'err', message: t('orphanedHint') }
+            : null);
+
         return `
           <article class="wcard" data-selected="${isSelected ? 'true' : 'false'}">
             <button
@@ -1911,8 +1939,8 @@
             </span>
             <div class="wcard-meta" title="${esc(metaPlainParts.join(' · '))}">${metaHtmlParts.join(' · ')}</div>
             ${
-              job.alert
-                ? `<div class="wcard-alert ${job.alert.level === 'err' || job.alert.level === 'error' ? 'is-err' : ''}">${esc(job.alert.message || job.alert.code)}</div>`
+              effectiveAlert
+                ? `<div class="wcard-alert ${effectiveAlert.level === 'err' || effectiveAlert.level === 'error' ? 'is-err' : ''}">${esc(effectiveAlert.message || effectiveAlert.code)}</div>`
                 : ''
             }
             ${renderWorkerDetailDrawer(job)}

@@ -188,5 +188,30 @@ describe('sidecars/panel v0.5 UI contracts', () => {
     assert.ok(appSrc.includes('renderPreservingFocus'), 'app.js should use renderPreservingFocus');
     assert.ok(appSrc.includes('updateWorkerChrome'), 'app.js should patch worker chrome off-tab');
     assert.ok(appSrc.includes('isSelectFocused'), 'app.js should defer background renders while select is focused');
+    assert.ok(appSrc.includes('formatRelativeTime'), 'app.js should define formatRelativeTime for worker cards');
+    assert.ok(appSrc.includes("t('orphanedHint')"), 'app.js should surface orphanedHint alert for orphaned workers');
+  });
+
+  it('formatRelativeTime renders localized relative ages cleanly', () => {
+    const appSrc = readFileSync(join(PANEL_DIR, 'app.js'), 'utf8');
+    const fnMatch = appSrc.match(/function formatRelativeTime\(iso\) \{[\s\S]*?\n  \}/);
+    assert.ok(fnMatch, 'Could not locate formatRelativeTime in app.js');
+
+    const { api } = loadI18nSandbox('zh');
+    const sandbox = { t: (k, v) => api.t(k, v), Date };
+    vm.createContext(sandbox);
+    vm.runInContext(`${fnMatch[0]}\nthis.formatRelativeTime = formatRelativeTime;`, sandbox);
+
+    const now = Date.now();
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 10_000).toISOString()), '刚刚');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 5 * 60_000).toISOString()), '5 分钟前');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 14 * 3600_000).toISOString()), '14 小时前');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 2 * 86400_000).toISOString()), '2 天前');
+
+    api.setLang('en');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 10_000).toISOString()), 'just now');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 5 * 60_000).toISOString()), '5m ago');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 14 * 3600_000).toISOString()), '14h ago');
+    assert.equal(sandbox.formatRelativeTime(new Date(now - 2 * 86400_000).toISOString()), '2d ago');
   });
 });

@@ -1478,6 +1478,9 @@ export function stopJob(jobId) {
           latest.lastError = latest.lastError || 'Stopped (orphaned supervisor).';
           writeJsonAtomic(statePath, latest);
         }
+        for (const relSecret of EPHEMERAL_SECRET_REL_PATHS) {
+          safeUnlinkUnderBase(jobDir, relSecret);
+        }
       } finally {
         lock.release();
       }
@@ -1493,6 +1496,15 @@ export function stopJob(jobId) {
     status: signaled ? 'stopping' : 'stopped',
   };
 }
+
+export const EPHEMERAL_SECRET_REL_PATHS = [
+  'runtime/agent/auth.json',
+  'runtime/agent/mcp.json',
+  'runtime/agent/mcp-auth.json',
+  'runtime/agent/models.json',
+  'runtime/opencode.json',
+  'runtime/zcode-home/.zcode/v2/provider_config.json',
+];
 
 function sleepSync(ms) {
   const arr = new Int32Array(new SharedArrayBuffer(4));
@@ -1542,14 +1554,12 @@ export function closeJob(jobId, { force = false } = {}) {
       'runtime/opencode.db',
       'runtime/opencode.db-wal',
       'runtime/opencode.db-shm',
-      'runtime/opencode.json',
       'runtime/zcode.sqlite',
       'runtime/zcode.sqlite-wal',
       'runtime/zcode.sqlite-shm',
-      'runtime/zcode-home/.zcode/v2/provider_config.json',
       'events.jsonl',
-      'runtime/agent/auth.json',
-      'runtime/agent/mcp.json',
+      'runtime/agent/models-store.json',
+      ...EPHEMERAL_SECRET_REL_PATHS,
       'agent/auth.json',
       'agent/mcp.json',
       'auth/auth.json',
