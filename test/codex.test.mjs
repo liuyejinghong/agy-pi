@@ -258,6 +258,7 @@ function setupCodexEnv() {
           display_name: 'GPT-6.3 Astra',
           visibility: 'list',
           context_window: 922000,
+          auto_compact_token_limit: 272000,
           supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'max' }],
         },
         {
@@ -395,6 +396,7 @@ timeout_ms = 5000
     const cxAstra = snapshot.models.find((m) => m.id === 'cx:magpie/khala/gpt-6.3-astra');
     const piAstra = snapshot.models.find((m) => m.id === 'khala/gpt-6.3-astra');
     assert.ok(cxAstra && piAstra);
+    assert.equal(cxAstra.contextWindow, 272000, 'should prefer effective auto_compact_token_limit over physical context_window');
     assert.equal(cxAstra.isMirror, false);
     assert.equal(piAstra.isMirror, true);
     assert.equal(piAstra.canonicalId, 'cx:magpie/khala/gpt-6.3-astra');

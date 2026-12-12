@@ -461,10 +461,18 @@ function readCodexModelList(catalogPath) {
     const slug = typeof m.slug === 'string' ? m.slug.trim() : '';
     if (!slug) continue;
     if (m.visibility === 'hide') continue;
+    const physicalCtx =
+      typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : null;
+    const compactLimit =
+      typeof m.auto_compact_token_limit === 'number' && m.auto_compact_token_limit > 0
+        ? m.auto_compact_token_limit
+        : null;
+    const effectiveCtx =
+      compactLimit && (!physicalCtx || compactLimit < physicalCtx) ? compactLimit : physicalCtx;
     out.push({
       slug,
       name: typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name.trim() : slug,
-      contextWindow: typeof m.context_window === 'number' ? m.context_window : null,
+      contextWindow: effectiveCtx,
       maxTokens: typeof m.max_output_tokens === 'number' ? m.max_output_tokens : null,
       supportedLevels: normalizeReasoningLevels(m.supported_reasoning_levels),
     });
@@ -528,6 +536,7 @@ export function getCodexCatalogSignature() {
         statSignature(cfgPath),
         statSignature(join(codexHome, 'auth.json')),
         statSignature(join(codexHome, 'models_cache.json')),
+        statSignature(join(codexHome, 'magpie-desktop-models.json')),
         extraCatalogPath ? statSignature(extraCatalogPath) : 'none',
         process.env.OPENAI_API_KEY ? '1' : '0',
       ].join('|')
